@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,8 +25,7 @@ type Member struct {
 // Claim is a parsed claim with its content hash.
 type Claim struct {
 	merge.Claim
-	Received *time.Time
-	Hash     string
+	Hash string
 }
 
 // Rejected is a record that cannot be used. Reason carries no field values.
@@ -39,7 +39,12 @@ type Rejected struct {
 // ErrPage means the whole page is unusable.
 var ErrPage = errors.New("invalid page")
 
-const day = "2006-01-02"
+var errNoData = fmt.Errorf("%w: expected an object with a data array", ErrPage)
+
+const (
+	day             = "2006-01-02"
+	missingMemberID = "missing_member_id"
+)
 
 // ParseMembers reads one page of GET /v1/members.
 func ParseMembers(body []byte) ([]Member, []Rejected, error) {
@@ -48,71 +53,16 @@ func ParseMembers(body []byte) ([]Member, []Rejected, error) {
 		Data         []json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(body, &page); err != nil || page.Data == nil {
-		return nil, nil, fmt.Errorf("%w: expected an object with a data array", ErrPage)
+		return nil, nil, errNoData
 	}
-	snap, err := time.Parse(day, page.SnapshotDate)
+	snapshot, err := time.Parse(day, page.SnapshotDate)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: snapshot_date must be YYYY-MM-DD", ErrPage)
 	}
-	var out []Member
-	var bad []Rejected
-	for i, raw := range page.Data {
-		f, hash, ok := fields(raw, page.SnapshotDate)
-		if !ok {
-			bad = append(bad, Rejected{i, "not_an_object", hash, raw})
-			continue
-		}
-		id := text(f["member_id"])
-		if id == "" {
-			bad = append(bad, Rejected{i, "missing_member_id", hash, raw})
-			continue
-		}
-		m := Member{Record: merge.Record{
-			MemberID:     id,
-			FirstName:    text(f["first_name"]),
-			LastName:     text(f["last_name"]),
-			Sex:          strings.ToUpper(text(f["sex"])),
-			Language:     strings.ToLower(text(f["preferred_language"])),
-			Phone:        Phone(text(f["phone"])),
-			CareManager:  text(f["care_manager"]),
-			RiskLevel:    text(f["risk_level"]),
-			LastOutcome:  strings.ToLower(text(f["last_contact_outcome"])),
-			Enrollment:   strings.ToLower(text(f["enrollment_status"])),
-			SnapshotDate: snap,
-			Hash:         hash,
-		}}
-		if y := text(f["birth_year"]); y != "" {
-			if _, err := fmt.Sscanf(y, "%4d", &m.BirthYear); err != nil || len(y) != 4 {
-				m.BirthYear = 0
-				m.Issues = append(m.Issues, "invalid_birth_year")
-			}
-		}
-		if s := text(f["last_contact_at"]); s != "" {
-			// RFC 3339 requires an offset. Without one the instant is unknown,
-			// so the record keeps its data but cannot win on recency.
-			if t, err := time.Parse(time.RFC3339, s); err == nil {
-				u := t.UTC()
-				m.LastContact = &u
-			} else {
-				m.Issues = append(m.Issues, "invalid_last_contact_at")
-			}
-		}
-		if list, ok := f["open_gaps"].([]any); ok {
-			for _, g := range list {
-				if s := strings.ToUpper(text(g)); s != "" {
-					m.OpenGaps = append(m.OpenGaps, s)
-				}
-			}
-		} else if f["open_gaps"] != nil {
-			m.Issues = append(m.Issues, "invalid_open_gaps")
-		}
-		var known bool
-		if m.OptOut, known = OptOut(text(f["outreach_opt_out"])); !known {
-			m.Issues = append(m.Issues, "unrecognised_opt_out")
-		}
-		out = append(out, m)
-	}
-	return out, bad, nil
+	ms, bad := parseEach(page.Data, page.SnapshotDate, func(f fields, hash string) (Member, string) {
+		return parseMember(f, hash, snapshot)
+	})
+	return ms, bad, nil
 }
 
 // ParseClaims reads GET /v1/claims/recent.
@@ -121,40 +71,124 @@ func ParseClaims(body []byte) ([]Claim, []Rejected, error) {
 		Data []json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(body, &page); err != nil || page.Data == nil {
-		return nil, nil, fmt.Errorf("%w: expected an object with a data array", ErrPage)
+		return nil, nil, errNoData
 	}
-	var out []Claim
-	var bad []Rejected
-	for i, raw := range page.Data {
-		f, hash, ok := fields(raw, "")
-		if !ok {
+	cs, bad := parseEach(page.Data, "", parseClaim)
+	return cs, bad, nil
+}
+
+// parseEach parses records one by one, so a bad record never blocks its page.
+// parse returns a reason when the record is unusable.
+func parseEach[T any](data []json.RawMessage, salt string, parse func(fields, string) (T, string)) (out []T, bad []Rejected) {
+	for i, raw := range data {
+		f, hash := decode(raw, salt)
+		if f == nil {
 			bad = append(bad, Rejected{i, "not_an_object", hash, raw})
 			continue
 		}
-		c := Claim{Hash: hash, Claim: merge.Claim{
-			MemberID: text(f["member_id"]),
-			Code:     strings.ToUpper(text(f["code"])),
-			Note:     strings.ToLower(text(f["note"])),
-		}}
-		service, err := time.Parse(day, text(f["service_date"]))
-		switch {
-		case c.MemberID == "":
-			bad = append(bad, Rejected{i, "missing_member_id", hash, raw})
-			continue
-		case c.Code == "":
-			bad = append(bad, Rejected{i, "missing_code", hash, raw})
-			continue
-		case err != nil:
-			bad = append(bad, Rejected{i, "invalid_service_date", hash, raw})
+		v, reason := parse(f, hash)
+		if reason != "" {
+			bad = append(bad, Rejected{i, reason, hash, raw})
 			continue
 		}
-		c.ServiceDate = service
-		if t, err := time.Parse(day, text(f["received_date"])); err == nil {
-			c.Received = &t
-		}
-		out = append(out, c)
+		out = append(out, v)
 	}
-	return out, bad, nil
+	return out, bad
+}
+
+func parseMember(f fields, hash string, snapshot time.Time) (Member, string) {
+	m := Member{Record: merge.Record{
+		MemberID:     f.text("member_id"),
+		FirstName:    f.text("first_name"),
+		LastName:     f.text("last_name"),
+		Sex:          strings.ToUpper(f.text("sex")),
+		Language:     strings.ToLower(f.text("preferred_language")),
+		Phone:        Phone(f.text("phone")),
+		CareManager:  f.text("care_manager"),
+		RiskLevel:    f.text("risk_level"),
+		LastOutcome:  strings.ToLower(f.text("last_contact_outcome")),
+		Enrollment:   strings.ToLower(f.text("enrollment_status")),
+		SnapshotDate: snapshot,
+		Hash:         hash,
+	}}
+	if m.MemberID == "" {
+		return m, missingMemberID
+	}
+	flag := func(ok bool, issue string) {
+		if !ok {
+			m.Issues = append(m.Issues, issue)
+		}
+	}
+	var ok bool
+	m.BirthYear, ok = birthYear(f.text("birth_year"))
+	flag(ok, "invalid_birth_year")
+	m.LastContact, ok = instant(f.text("last_contact_at"))
+	flag(ok, "invalid_last_contact_at")
+	m.OpenGaps, ok = gapList(f["open_gaps"])
+	flag(ok, "invalid_open_gaps")
+	m.OptOut, ok = OptOut(f.text("outreach_opt_out"))
+	flag(ok, "unrecognised_opt_out")
+	return m, ""
+}
+
+func parseClaim(f fields, hash string) (Claim, string) {
+	c := Claim{Hash: hash, Claim: merge.Claim{
+		MemberID: f.text("member_id"),
+		Code:     strings.ToUpper(f.text("code")),
+		Note:     strings.ToLower(f.text("note")),
+	}}
+	service, err := time.Parse(day, f.text("service_date"))
+	c.ServiceDate = service
+	switch {
+	case c.MemberID == "":
+		return c, missingMemberID
+	case c.Code == "":
+		return c, "missing_code"
+	case err != nil:
+		return c, "invalid_service_date"
+	}
+	return c, ""
+}
+
+func birthYear(s string) (int, bool) {
+	if s == "" {
+		return 0, true
+	}
+	y, err := strconv.Atoi(s)
+	if err != nil || y < 1900 || y > 2100 {
+		return 0, false
+	}
+	return y, true
+}
+
+// instant needs an offset, as RFC 3339 does. Without one the moment is unknown,
+// so the record keeps its data but cannot win on recency.
+func instant(s string) (*time.Time, bool) {
+	if s == "" {
+		return nil, true
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return nil, false
+	}
+	t = t.UTC()
+	return &t, true
+}
+
+// gapList returns nil when the source gave no usable list, which is not the
+// same as an empty list.
+func gapList(v any) ([]string, bool) {
+	list, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := []string{}
+	for _, g := range list {
+		if s := strings.ToUpper(text(g)); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out, true
 }
 
 // OptOut reads the mixed opt-out coding. A blank means no preference stated.
@@ -183,25 +217,32 @@ func Phone(s string) string {
 	return d
 }
 
-// fields decodes one record and hashes its canonical form (sorted keys), so a
-// resent record hashes the same whatever its whitespace or key order.
-func fields(raw json.RawMessage, salt string) (map[string]any, string, bool) {
+type fields map[string]any
+
+func (f fields) text(name string) string { return text(f[name]) }
+
+// decode returns nil fields unless raw is an object. The hash covers the
+// canonical form (sorted keys), so a resent record hashes the same whatever its
+// whitespace or key order.
+func decode(raw json.RawMessage, salt string) (fields, string) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	var f map[string]any
-	err := dec.Decode(&f)
-	canon := []byte(raw)
-	if err == nil && f != nil {
-		canon, _ = json.Marshal(f)
+	var f fields
+	canonical := []byte(raw)
+	if dec.Decode(&f) != nil {
+		f = nil
+	} else if f != nil {
+		canonical, _ = json.Marshal(f)
 	}
-	sum := sha256.Sum256(append([]byte(salt+"\n"), canon...))
-	return f, hex.EncodeToString(sum[:]), err == nil && f != nil
+	sum := sha256.Sum256(append([]byte(salt+"\n"), canonical...))
+	return f, hex.EncodeToString(sum[:])
 }
 
+// text also drops NUL, which JSON allows but Postgres cannot store.
 func text(v any) string {
 	switch x := v.(type) {
 	case string:
-		return strings.TrimSpace(x)
+		return strings.TrimSpace(strings.ReplaceAll(x, "\x00", ""))
 	case json.Number:
 		return x.String()
 	case bool:

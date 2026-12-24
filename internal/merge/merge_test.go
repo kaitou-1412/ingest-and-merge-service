@@ -139,7 +139,7 @@ func TestClaimsCloseGaps(t *testing.T) {
 func TestGapsFollowTheSnapshotNotTheContact(t *testing.T) {
 	old := rec("1", "Pat", func(r *merge.Record) { r.LastContact = at("2026-12-10T00:00:00Z") })
 	next := rec("1", "Pat", func(r *merge.Record) {
-		r.SnapshotDate, r.OpenGaps, r.Hash = date("2026-12-20"), nil, "n"
+		r.SnapshotDate, r.OpenGaps, r.Hash = date("2026-12-20"), []string{}, "n"
 	})
 	if g := build([]merge.Record{old, next}).Golden[0]; len(g.OpenGaps) != 0 {
 		t.Errorf("open gaps = %v, want the newest snapshot's", g.OpenGaps)

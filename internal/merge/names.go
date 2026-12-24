@@ -24,11 +24,9 @@ var nicknames = map[string][]string{
 	"trish": {"patricia"}, "vern": {"vernon"}, "will": {"william"},
 }
 
+// sameFirstName expects two non-blank names; match never compares blanks.
 func sameFirstName(a, b string) bool {
 	a, b = fold(a), fold(b)
-	if a == "" || b == "" {
-		return false
-	}
 	if a == b || slices.Contains(nicknames[a], b) || slices.Contains(nicknames[b], a) {
 		return true
 	}

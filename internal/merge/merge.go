@@ -22,7 +22,7 @@ type Record struct {
 	Phone        string // digits only
 	CareManager  string
 	RiskLevel    string
-	OpenGaps     []string
+	OpenGaps     []string   // nil when the source did not say; empty when it said none
 	LastContact  *time.Time // UTC; nil when never contacted
 	LastOutcome  string
 	OptOut       bool
@@ -97,7 +97,7 @@ func Build(records []Record, claims []Claim, rules Rules) Result {
 	}
 	current := make([]Record, 0, len(versions))
 	for _, vs := range versions {
-		current = append(current, slices.MaxFunc(vs, compareRecency))
+		current = append(current, consolidate(vs))
 	}
 	slices.SortFunc(current, func(a, b Record) int { return cmp.Compare(a.MemberID, b.MemberID) })
 
@@ -112,6 +112,27 @@ func Build(records []Record, claims []Claim, rules Rules) Result {
 	}
 	slices.SortFunc(res.Golden, func(a, b Golden) int { return cmp.Compare(a.PrimaryID, b.PrimaryID) })
 	return res
+}
+
+// consolidate returns the most recent record with its blanks filled from older
+// ones, so a blank never overwrites a value. The last outcome is not filled: it
+// belongs to the last contact.
+func consolidate(rs []Record) Record {
+	byRecency := slices.Clone(rs)
+	slices.SortFunc(byRecency, func(a, b Record) int { return compareRecency(b, a) })
+	out := byRecency[0]
+	for _, r := range byRecency[1:] {
+		out.FirstName = cmp.Or(out.FirstName, r.FirstName)
+		out.LastName = cmp.Or(out.LastName, r.LastName)
+		out.Sex = cmp.Or(out.Sex, r.Sex)
+		out.BirthYear = cmp.Or(out.BirthYear, r.BirthYear)
+		out.Language = cmp.Or(out.Language, r.Language)
+		out.Phone = cmp.Or(out.Phone, r.Phone)
+		out.CareManager = cmp.Or(out.CareManager, r.CareManager)
+		out.RiskLevel = cmp.Or(out.RiskLevel, r.RiskLevel)
+		out.Enrollment = cmp.Or(out.Enrollment, r.Enrollment)
+	}
+	return out
 }
 
 // compareRecency orders by event time, then snapshot, then two fixed
@@ -142,13 +163,10 @@ type blockKey struct {
 	birthYear   int
 }
 
-// match groups records that are certainly the same person. Within a block of
-// equal last name, birth year and phone, every pair must match; if only some
-// do (Pat with both Patricia and Patrick), nobody merges and the group is
-// flagged. A wrong merge is a PHI incident; a duplicate is an annoyance.
-func match(current []Record) ([][]Record, []Review) {
+// match groups records that are certainly the same person. A wrong merge is a
+// PHI incident; a duplicate is an annoyance, so any doubt keeps records apart.
+func match(current []Record) (clusters [][]Record, reviews []Review) {
 	blocks := map[blockKey][]Record{}
-	var clusters [][]Record
 	for _, r := range current {
 		k := blockKey{fold(r.LastName), r.Phone, r.BirthYear}
 		if k.last == "" || k.phone == "" || k.birthYear == 0 || fold(r.FirstName) == "" {
@@ -157,25 +175,34 @@ func match(current []Record) ([][]Record, []Review) {
 		}
 		blocks[k] = append(blocks[k], r)
 	}
-	var reviews []Review
 	for _, block := range blocks {
-		for _, comp := range components(block) {
-			if allPairsMatch(comp) {
-				clusters = append(clusters, comp)
-				continue
-			}
-			for _, r := range comp {
-				clusters = append(clusters, []Record{r})
-			}
-			reviews = append(reviews, Review{SourceIDs: ids(comp), Reason: "ambiguous_first_name"})
-		}
-		if len(block) > 1 && len(components(block)) > 1 {
-			reviews = append(reviews, Review{SourceIDs: ids(block), Reason: "same_last_name_birth_year_phone"})
-		}
+		c, r := resolve(block)
+		clusters, reviews = append(clusters, c...), append(reviews, r...)
 	}
 	slices.SortFunc(reviews, func(a, b Review) int {
 		return cmp.Or(slices.Compare(a.SourceIDs, b.SourceIDs), cmp.Compare(a.Reason, b.Reason))
 	})
+	return clusters, reviews
+}
+
+// resolve splits records sharing last name, birth year and phone into people.
+// Every pair in a person must match; if only some do (Pat with both Patricia
+// and Patrick), nobody in that group merges and it is flagged.
+func resolve(block []Record) (clusters [][]Record, reviews []Review) {
+	groups := components(block)
+	for _, group := range groups {
+		if allPairsMatch(group) {
+			clusters = append(clusters, group)
+			continue
+		}
+		for _, r := range group {
+			clusters = append(clusters, []Record{r})
+		}
+		reviews = append(reviews, Review{SourceIDs: ids(group), Reason: "ambiguous_first_name"})
+	}
+	if len(groups) > 1 {
+		reviews = append(reviews, Review{SourceIDs: ids(block), Reason: "same_last_name_birth_year_phone"})
+	}
 	return clusters, reviews
 }
 
@@ -186,29 +213,22 @@ func samePerson(a, b Record) bool {
 	return sameFirstName(a.FirstName, b.FirstName)
 }
 
+// components groups records linked directly or through others by samePerson.
 func components(rs []Record) [][]Record {
-	seen := make([]bool, len(rs))
-	var out [][]Record
-	for i := range rs {
-		if seen[i] {
-			continue
-		}
-		seen[i] = true
-		queue, comp := []int{i}, []Record{}
-		for len(queue) > 0 {
-			n := queue[0]
-			queue = queue[1:]
-			comp = append(comp, rs[n])
-			for j := range rs {
-				if !seen[j] && samePerson(rs[n], rs[j]) {
-					seen[j] = true
-					queue = append(queue, j)
-				}
+	var groups [][]Record
+	for _, r := range rs {
+		joined := []Record{r}
+		var apart [][]Record
+		for _, g := range groups {
+			if slices.ContainsFunc(g, func(o Record) bool { return samePerson(r, o) }) {
+				joined = append(joined, g...)
+			} else {
+				apart = append(apart, g)
 			}
 		}
-		out = append(out, comp)
+		groups = append(apart, joined)
 	}
-	return out
+	return groups
 }
 
 func allPairsMatch(rs []Record) bool {
@@ -225,30 +245,11 @@ func allPairsMatch(rs []Record) bool {
 // golden merges one person. current holds the latest version per source ID;
 // all holds every version ever received, which is what makes opt-out sticky.
 func golden(current, all []Record, claims []Claim, rules Rules) Golden {
-	byRecency := slices.Clone(current)
-	slices.SortFunc(byRecency, func(a, b Record) int { return compareRecency(b, a) })
-	pick := func(f func(Record) string) string {
-		for _, r := range byRecency {
-			if v := f(r); v != "" {
-				return v // blanks never overwrite a value
-			}
-		}
-		return ""
-	}
-	top := byRecency[0]
+	top := consolidate(current)
 	g := Golden{
-		SourceIDs:   ids(current),
-		FirstName:   pick(func(r Record) string { return r.FirstName }),
-		LastName:    pick(func(r Record) string { return r.LastName }),
-		Sex:         pick(func(r Record) string { return r.Sex }),
-		Language:    pick(func(r Record) string { return r.Language }),
-		Phone:       pick(func(r Record) string { return r.Phone }),
-		CareManager: pick(func(r Record) string { return r.CareManager }),
-		RiskLevel:   pick(func(r Record) string { return r.RiskLevel }),
-		Enrollment:  pick(func(r Record) string { return r.Enrollment }),
-		BirthYear:   top.BirthYear,
-		LastContact: top.LastContact,
-		LastOutcome: top.LastOutcome,
+		SourceIDs: ids(current), FirstName: top.FirstName, LastName: top.LastName, Sex: top.Sex,
+		BirthYear: top.BirthYear, Language: top.Language, Phone: top.Phone, CareManager: top.CareManager,
+		RiskLevel: top.RiskLevel, LastContact: top.LastContact, LastOutcome: top.LastOutcome, Enrollment: top.Enrollment,
 	}
 	g.PrimaryID = g.SourceIDs[0]
 	for _, r := range all {
@@ -257,7 +258,7 @@ func golden(current, all []Record, claims []Claim, rules Rules) Golden {
 			g.SnapshotDate = r.SnapshotDate
 		}
 	}
-	g.OpenGaps, g.ClosedGaps = gaps(g.SourceIDs, g.SnapshotDate, all, claims, rules)
+	g.OpenGaps, g.ClosedGaps = gaps(g.SourceIDs, all, claims, rules)
 	g.Conflicts = conflicts(current)
 	return g
 }
@@ -266,25 +267,32 @@ func golden(current, all []Record, claims []Claim, rules Rules) Golden {
 // the last contact. Disagreement within one snapshot leaves the gap open, since
 // a missed call costs more than an extra one. Claims in the snapshot's measure
 // year then close gaps, whichever of the person's IDs they arrived under.
-func gaps(sourceIDs []string, snapshot time.Time, all []Record, claims []Claim, rules Rules) (open, closed []string) {
-	listed := map[string]bool{}
-	for _, r := range all {
-		if r.SnapshotDate.Equal(snapshot) {
-			for _, m := range r.OpenGaps {
-				listed[m] = true
-			}
-		}
-	}
-	for m := range listed {
+func gaps(sourceIDs []string, all []Record, claims []Claim, rules Rules) (open, closed []string) {
+	listed, snapshot := newestGaps(all)
+	for _, m := range listed {
 		if closedByClaim(m, sourceIDs, snapshot.Year(), claims, rules) {
 			closed = append(closed, m)
 		} else {
 			open = append(open, m)
 		}
 	}
-	slices.Sort(open)
-	slices.Sort(closed)
 	return open, closed
+}
+
+// newestGaps returns every gap listed in the newest snapshot that has a gap
+// list. A missing list means unknown, so the previous one still stands.
+func newestGaps(all []Record) (listed []string, snapshot time.Time) {
+	for _, r := range all {
+		if r.OpenGaps == nil || r.SnapshotDate.Before(snapshot) {
+			continue
+		}
+		if r.SnapshotDate.After(snapshot) {
+			listed, snapshot = nil, r.SnapshotDate
+		}
+		listed = append(listed, r.OpenGaps...)
+	}
+	slices.Sort(listed)
+	return slices.Compact(listed), snapshot
 }
 
 func closedByClaim(measure string, sourceIDs []string, year int, claims []Claim, rules Rules) bool {
