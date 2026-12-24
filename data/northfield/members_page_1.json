@@ -1,0 +1,9 @@
+{
+ "snapshot_date": "2026-12-16", "page": 1, "page_size": 50, "total_pages": 1, "next_page": null,
+ "data": [
+  {"member_id": "SYN-M-024166", "first_name": "Teodora", "last_name": "Vance", "sex": "F", "birth_year": 1950, "preferred_language": "en", "phone": "(616) 555-0101", "care_manager": "Quinn R.", "risk_level": "High", "open_gaps": ["CBP"], "last_contact_at": "2026-11-02T15:00:00Z", "last_contact_outcome": "voicemail", "outreach_opt_out": "N", "enrollment_status": "active"},
+  {"member_id": "SYN-M-000475", "first_name": "Bill", "last_name": "Hargrove", "sex": "M", "birth_year": 1948, "preferred_language": "es", "phone": "(616) 555-0102", "care_manager": "Quinn R.", "risk_level": "Low", "open_gaps": ["CBP"], "last_contact_at": null, "last_contact_outcome": null, "outreach_opt_out": "", "enrollment_status": "active"},
+  {"member_id": "SYN-M-900001", "first_name": "William", "last_name": "Hargrove", "sex": "M", "birth_year": 1948, "preferred_language": "es", "phone": "(616) 555-0102", "care_manager": "Quinn R.", "risk_level": "Low", "open_gaps": ["CBP"], "last_contact_at": "2026-10-02T15:00:00-05:00", "last_contact_outcome": "no_answer", "outreach_opt_out": "no", "enrollment_status": "active"},
+  {"member_id": "SYN-M-900002", "first_name": "Odette", "last_name": "Hargrove", "sex": "F", "birth_year": 1951, "preferred_language": "en", "phone": "(616) 555-0102", "care_manager": "Quinn R.", "risk_level": "Moderate", "open_gaps": ["BCS-E"], "last_contact_at": "2026-10-05T15:00:00Z", "last_contact_outcome": "reached", "outreach_opt_out": "Y", "enrollment_status": "active"}
+ ]
+}
