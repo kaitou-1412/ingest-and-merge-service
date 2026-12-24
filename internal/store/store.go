@@ -2,12 +2,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
 	_ "embed"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -26,6 +26,9 @@ var schema string
 
 // ErrNotFound is returned when an ID resolves to nobody in the tenant.
 var ErrNotFound = errors.New("not found")
+
+// ErrURL replaces the parse error, which could echo the password.
+var ErrURL = errors.New("invalid DATABASE_URL")
 
 // Store is safe for concurrent use.
 type Store struct {
@@ -70,7 +73,7 @@ type Counts struct {
 func Open(ctx context.Context, url string, rules merge.Rules) (*Store, error) {
 	pool, err := pgxpool.New(ctx, url)
 	if err != nil {
-		return nil, errors.New("invalid DATABASE_URL") // the cause could echo the password
+		return nil, ErrURL
 	}
 	if _, err := pool.Exec(ctx, schema); err != nil {
 		pool.Close()
@@ -85,10 +88,9 @@ func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 // tenantTx is the only way this package reaches tenant data.
 func (s *Store) tenantTx(ctx context.Context, tenant string, fn func(pgx.Tx) error) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SET LOCAL ROLE ims_app`); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenant); err != nil {
+		// Both settings are local to the transaction, so a pooled connection
+		// never carries one tenant's identity into the next request.
+		if _, err := tx.Exec(ctx, `SELECT set_config('role', 'ims_app', true), set_config('app.tenant_id', $1, true)`, tenant); err != nil {
 			return err
 		}
 		return fn(tx)
@@ -102,16 +104,15 @@ func (s *Store) IngestMembers(ctx context.Context, tenant string, body []byte) (
 		return s.failed(ctx, tenant, "members", err)
 	}
 	run := Run{Kind: "members", Received: len(ms) + len(bad), Rejected: len(bad)}
-	return s.ingest(ctx, tenant, run, bad, func(b *pgx.Batch) {
-		for _, m := range ms {
-			issues := m.Issues
-			if issues == nil {
-				issues = []string{}
-			}
-			b.Queue(`INSERT INTO member_versions (tenant_id, content_hash, member_id, record, issues)
-				VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, tenant, m.Hash, m.MemberID, m.Record, issues)
+	b := &pgx.Batch{}
+	for _, m := range ms {
+		if len(m.Issues) > 0 {
+			run.Flagged++
 		}
-	}, countIssues(ms))
+		b.Queue(`INSERT INTO member_versions (tenant_id, content_hash, member_id, record, issues)
+			VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, tenant, m.Hash, m.MemberID, m.Record, nonNil(m.Issues)).Exec(run.countInsert)
+	}
+	return s.ingest(ctx, tenant, &run, b, bad)
 }
 
 // IngestClaims stores a claims feed and rebuilds the tenant's golden records.
@@ -121,23 +122,20 @@ func (s *Store) IngestClaims(ctx context.Context, tenant string, body []byte) (R
 		return s.failed(ctx, tenant, "claims", err)
 	}
 	run := Run{Kind: "claims", Received: len(cs) + len(bad), Rejected: len(bad)}
-	return s.ingest(ctx, tenant, run, bad, func(b *pgx.Batch) {
-		for _, c := range cs {
-			b.Queue(`INSERT INTO claims (tenant_id, content_hash, record)
-				VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, tenant, c.Hash, c.Claim)
-		}
-	}, 0)
-}
-
-func countIssues(ms []source.Member) (n int) {
-	for _, m := range ms {
-		if len(m.Issues) > 0 {
-			n++
-		}
+	b := &pgx.Batch{}
+	for _, c := range cs {
+		b.Queue(`INSERT INTO claims (tenant_id, content_hash, record)
+			VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, tenant, c.Hash, c.Claim).Exec(run.countInsert)
 	}
-	return n
+	return s.ingest(ctx, tenant, &run, b, bad)
 }
 
+func (r *Run) countInsert(tag pgconn.CommandTag) error {
+	r.Inserted += int(tag.RowsAffected())
+	return nil
+}
+
+// failed records an unusable page and returns why it was unusable.
 func (s *Store) failed(ctx context.Context, tenant, kind string, cause error) (Run, error) {
 	run := Run{Kind: kind, Status: "failed"}
 	if err := s.tenantTx(ctx, tenant, func(tx pgx.Tx) error { return insertRun(ctx, tx, tenant, &run) }); err != nil {
@@ -146,37 +144,26 @@ func (s *Store) failed(ctx context.Context, tenant, kind string, cause error) (R
 	return run, cause
 }
 
-func (s *Store) ingest(ctx context.Context, tenant string, run Run, bad []source.Rejected, queue func(*pgx.Batch), flagged int) (Run, error) {
-	run.Status, run.Flagged = "succeeded", flagged
+// ingest runs the inserts and the rebuild in one transaction: a page is applied
+// completely or not at all.
+func (s *Store) ingest(ctx context.Context, tenant string, run *Run, inserts *pgx.Batch, bad []source.Rejected) (Run, error) {
+	run.Status = "succeeded"
+	for _, r := range bad {
+		inserts.Queue(`INSERT INTO dead_letters (tenant_id, content_hash, kind, reason, raw)
+			VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, tenant, r.Hash, run.Kind, r.Reason, storable(string(r.Raw)))
+	}
 	err := s.tenantTx(ctx, tenant, func(tx pgx.Tx) error {
 		// One writer per tenant: concurrent replays queue here.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, tenant); err != nil {
 			return err
 		}
-		b := &pgx.Batch{}
-		queue(b)
-		res := tx.SendBatch(ctx, b)
-		for range b.Len() {
-			tag, err := res.Exec()
-			if err != nil {
-				_ = res.Close()
-				return err
-			}
-			run.Inserted += int(tag.RowsAffected())
-		}
-		if err := res.Close(); err != nil {
+		if err := tx.SendBatch(ctx, inserts).Close(); err != nil {
 			return err
 		}
 		run.Duplicates = run.Received - run.Rejected - run.Inserted
-		for _, r := range bad {
-			if _, err := tx.Exec(ctx, `INSERT INTO dead_letters (tenant_id, content_hash, kind, reason, raw)
-				VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, tenant, r.Hash, run.Kind, r.Reason, string(r.Raw)); err != nil {
-				return err
-			}
-		}
-		return s.rebuild(ctx, tx, tenant, &run)
+		return s.rebuild(ctx, tx, tenant, run)
 	})
-	return run, err
+	return *run, err
 }
 
 // rebuild recomputes the tenant from stored versions and writes only what changed.
@@ -189,79 +176,78 @@ func (s *Store) rebuild(ctx context.Context, tx pgx.Tx, tenant string, run *Run)
 	if err != nil {
 		return err
 	}
-	res := merge.Build(records, claims, s.rules)
-
-	type old struct {
-		fingerprint string
-		sources     []string
-	}
-	before := map[string]old{}
-	rows, err := tx.Query(ctx, `SELECT primary_id, fingerprint, record FROM golden_members WHERE tenant_id=$1`, tenant)
+	stored, err := loadJSON[merge.Golden](ctx, tx, `SELECT record FROM golden_members WHERE tenant_id=$1`, tenant)
 	if err != nil {
 		return err
 	}
-	var id, fp string
-	var g merge.Golden
-	if _, err := pgx.ForEachRow(rows, []any{&id, &fp, &g}, func() error {
-		before[id] = old{fp, g.SourceIDs}
-		g = merge.Golden{}
-		return nil
-	}); err != nil {
+	res := merge.Build(records, claims, s.rules)
+	changed, removed := diff(stored, res.Golden)
+	run.GoldenTotal, run.GoldenChanged = len(res.Golden), len(changed)+len(removed)
+	if err := insertRun(ctx, tx, tenant, run); err != nil {
 		return err
 	}
-
-	type event struct {
-		action string
-		g      merge.Golden
-	}
-	var events []event
 	b := &pgx.Batch{}
-	for _, g := range res.Golden {
-		fp := fingerprint(g)
-		prev, existed := before[g.PrimaryID]
-		delete(before, g.PrimaryID)
-		if prev.fingerprint == fp {
-			continue
-		}
-		run.GoldenChanged++
-		b.Queue(`INSERT INTO golden_members (tenant_id, primary_id, fingerprint, record, care_manager_id, language, open_gaps, opted_out)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-			ON CONFLICT (tenant_id, primary_id) DO UPDATE SET fingerprint=excluded.fingerprint, record=excluded.record,
-			care_manager_id=excluded.care_manager_id, language=excluded.language, open_gaps=excluded.open_gaps, opted_out=excluded.opted_out`,
-			tenant, g.PrimaryID, fp, g, Slug(g.CareManager), g.Language, nonNil(g.OpenGaps), g.OptOut)
-		for _, sid := range g.SourceIDs {
-			b.Queue(`INSERT INTO member_refs (tenant_id, member_id, primary_id) VALUES ($1,$2,$3)
-				ON CONFLICT (tenant_id, member_id) DO UPDATE SET primary_id=excluded.primary_id`, tenant, sid, g.PrimaryID)
-		}
-		if (existed || len(g.SourceIDs) > 1) && !slices.Equal(prev.sources, g.SourceIDs) {
-			events = append(events, event{"merged", g})
-			if len(g.SourceIDs) < len(prev.sources) {
-				events[len(events)-1].action = "split"
-			}
-		}
+	for _, c := range changed {
+		queueChange(b, tenant, run.ID, c)
 	}
-	for id := range before { // absorbed into another person
-		run.GoldenChanged++
+	for _, id := range removed {
 		b.Queue(`DELETE FROM golden_members WHERE tenant_id=$1 AND primary_id=$2`, tenant, id)
 	}
 	b.Queue(`DELETE FROM merge_reviews WHERE tenant_id=$1`, tenant)
 	for _, r := range res.Reviews {
 		b.Queue(`INSERT INTO merge_reviews (tenant_id, source_ids, reason) VALUES ($1,$2,$3)`, tenant, r.SourceIDs, r.Reason)
 	}
-	if err := tx.SendBatch(ctx, b).Close(); err != nil {
-		return err
+	return tx.SendBatch(ctx, b).Close()
+}
+
+// change is a golden record to write; action is set when its source IDs changed.
+type change struct {
+	merge.Golden
+	action string
+}
+
+// diff compares by JSON, the form golden records are stored in. removed holds
+// the primary IDs of people absorbed into someone else.
+func diff(stored, built []merge.Golden) (changed []change, removed []string) {
+	before := map[string]merge.Golden{}
+	for _, g := range stored {
+		before[g.PrimaryID] = g
 	}
-	run.GoldenTotal = len(res.Golden)
-	if err := insertRun(ctx, tx, tenant, run); err != nil {
-		return err
-	}
-	for _, e := range events {
-		if _, err := tx.Exec(ctx, `INSERT INTO merge_audit (tenant_id, run_id, action, primary_id, source_ids, conflicts)
-			VALUES ($1,$2,$3,$4,$5,$6)`, tenant, run.ID, e.action, e.g.PrimaryID, e.g.SourceIDs, nonNil(e.g.Conflicts)); err != nil {
-			return err
+	for _, g := range built {
+		prev := before[g.PrimaryID]
+		delete(before, g.PrimaryID)
+		if !sameJSON(prev, g) {
+			changed = append(changed, change{g, auditAction(len(prev.SourceIDs), len(g.SourceIDs))})
 		}
 	}
-	return nil
+	return changed, slices.Sorted(maps.Keys(before))
+}
+
+func auditAction(before, after int) string {
+	switch {
+	case after > max(before, 1):
+		return "merged"
+	case after < before:
+		return "split"
+	}
+	return ""
+}
+
+func queueChange(b *pgx.Batch, tenant string, runID int64, c change) {
+	g := c.Golden
+	b.Queue(`INSERT INTO golden_members (tenant_id, primary_id, record, care_manager_id, language, open_gaps, opted_out)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (tenant_id, primary_id) DO UPDATE SET record=excluded.record,
+		care_manager_id=excluded.care_manager_id, language=excluded.language, open_gaps=excluded.open_gaps, opted_out=excluded.opted_out`,
+		tenant, g.PrimaryID, g, Slug(g.CareManager), g.Language, nonNil(g.OpenGaps), g.OptOut)
+	for _, id := range g.SourceIDs {
+		b.Queue(`INSERT INTO member_refs (tenant_id, member_id, primary_id) VALUES ($1,$2,$3)
+			ON CONFLICT (tenant_id, member_id) DO UPDATE SET primary_id=excluded.primary_id`, tenant, id, g.PrimaryID)
+	}
+	if c.action != "" {
+		b.Queue(`INSERT INTO merge_audit (tenant_id, run_id, action, primary_id, source_ids, conflicts)
+			VALUES ($1,$2,$3,$4,$5,$6)`, tenant, runID, c.action, g.PrimaryID, g.SourceIDs, nonNil(g.Conflicts))
+	}
 }
 
 func insertRun(ctx context.Context, tx pgx.Tx, tenant string, r *Run) error {
@@ -277,6 +263,9 @@ const selectMember = `SELECT r.ref::text, g.record FROM golden_members g
 
 // Get resolves a golden ID, any merged record's former golden ID, or a source ID.
 func (s *Store) Get(ctx context.Context, tenant, id string) (Member, error) {
+	if storable(id) != id {
+		return Member{}, ErrNotFound
+	}
 	ms, err := s.members(ctx, tenant, selectMember+` AND g.primary_id =
 		(SELECT primary_id FROM member_refs WHERE tenant_id=$1 AND (member_id=$2 OR ref::text=$2) LIMIT 1)`, tenant, id)
 	if err != nil {
@@ -291,14 +280,14 @@ func (s *Store) Get(ctx context.Context, tenant, id string) (Member, error) {
 // Filter narrows a search; empty fields match everything.
 type Filter struct {
 	CareManager, Language, Gap string
-	ContactableOnly            bool // drops opted-out and non-active members
+	ContactableOnly            bool // drops opted-out, non-active and no-gap members
 	Limit, Offset              int
 }
 
 // Search lists members in a stable order.
 func (s *Store) Search(ctx context.Context, tenant string, f Filter) ([]Member, error) {
 	return s.members(ctx, tenant, selectMember+` AND ($2='' OR g.care_manager_id=$2) AND ($3='' OR g.language=$3)
-		AND ($4='' OR $4=ANY(g.open_gaps)) AND (NOT $5 OR (NOT g.opted_out AND g.record->>'Enrollment'='active'))
+		AND ($4='' OR $4=ANY(g.open_gaps)) AND (NOT $5 OR (NOT g.opted_out AND g.record->>'Enrollment'='active' AND cardinality(g.open_gaps)>0))
 		ORDER BY g.primary_id LIMIT NULLIF($6,0) OFFSET $7`,
 		tenant, f.CareManager, f.Language, f.Gap, f.ContactableOnly, f.Limit, f.Offset)
 }
@@ -353,10 +342,15 @@ func loadJSON[T any](ctx context.Context, tx pgx.Tx, q, tenant string) ([]T, err
 	return pgx.CollectRows(rows, pgx.RowTo[T])
 }
 
-func fingerprint(g merge.Golden) string {
-	b, _ := json.Marshal(g)
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+func sameJSON(a, b merge.Golden) bool {
+	x, _ := json.Marshal(a)
+	y, _ := json.Marshal(b)
+	return bytes.Equal(x, y)
+}
+
+// storable drops what Postgres text cannot hold: NUL and invalid UTF-8.
+func storable(s string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", ""), "")
 }
 
 func nonNil(s []string) []string {
@@ -377,11 +371,16 @@ func Slug(s string) string {
 // puts the offending row in its messages, so only the SQLSTATE is kept.
 func SafeError(err error) string {
 	var pg *pgconn.PgError
+	var connect *pgconn.ConnectError
 	switch {
 	case err == nil:
 		return ""
 	case errors.As(err, &pg):
 		return "postgres " + pg.Code
+	case errors.Is(err, ErrURL):
+		return ErrURL.Error()
+	case errors.As(err, &connect):
+		return "cannot connect to the database"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, context.Canceled):

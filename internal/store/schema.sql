@@ -23,10 +23,11 @@ CREATE TABLE IF NOT EXISTS member_refs (
   ref uuid NOT NULL DEFAULT gen_random_uuid(), primary_id text NOT NULL,
   PRIMARY KEY (tenant_id, member_id), UNIQUE (tenant_id, ref));
 CREATE TABLE IF NOT EXISTS golden_members (
-  tenant_id text NOT NULL, primary_id text NOT NULL, fingerprint text NOT NULL,
+  tenant_id text NOT NULL, primary_id text NOT NULL,
   record jsonb NOT NULL, care_manager_id text NOT NULL, language text NOT NULL,
   open_gaps text[] NOT NULL, opted_out boolean NOT NULL,
   PRIMARY KEY (tenant_id, primary_id));
+ALTER TABLE golden_members DROP COLUMN IF EXISTS fingerprint; -- used by the first release
 CREATE INDEX IF NOT EXISTS golden_by_manager ON golden_members (tenant_id, care_manager_id);
 CREATE TABLE IF NOT EXISTS merge_reviews (
   tenant_id text NOT NULL, source_ids text[] NOT NULL, reason text NOT NULL,
