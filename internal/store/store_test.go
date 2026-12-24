@@ -28,7 +28,7 @@ func open(t *testing.T) *Store {
 	}
 	t.Cleanup(s.Close)
 	if _, err := s.pool.Exec(t.Context(), `TRUNCATE member_versions, claims, member_refs, golden_members,
-		merge_reviews, ingest_runs, dead_letters, merge_audit`); err != nil {
+		merge_reviews, ingest_runs, dead_letters, merge_audit, feed_flips`); err != nil {
 		t.Fatal(err)
 	}
 	return s
@@ -51,7 +51,7 @@ func ingestFile(t *testing.T, s *Store, tenant, name string) Run {
 	return run
 }
 
-var files = []string{"members_page_1.json", "members_page_2.json", "members_page_3.json", "recent_claims.json"}
+var files = []string{"members_page_1.json", "members_page_2.json", "members_page_3.json", "recent_claims.json", "members_v2_overlap.json"}
 
 func snapshot(t *testing.T, s *Store, tenant string) ([]Member, Counts) {
 	t.Helper()
@@ -59,11 +59,11 @@ func snapshot(t *testing.T, s *Store, tenant string) ([]Member, Counts) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, _, err := s.Status(t.Context(), tenant)
+	st, err := s.Status(t.Context(), tenant)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ms, c
+	return ms, st.Counts
 }
 
 func TestReplayChangesNothing(t *testing.T) {
@@ -72,7 +72,8 @@ func TestReplayChangesNothing(t *testing.T) {
 		ingestFile(t, s, "lakeshore", f)
 	}
 	before, counts := snapshot(t, s, "lakeshore")
-	want := Counts{SourceIDs: 115, GoldenMembers: 112, MergedPeople: 3, OptedOut: 16, GapsClosed: 4, Claims: 8}
+	want := Counts{SourceIDs: 116, GoldenMembers: 113, MergedPeople: 3, OptedOut: 17, GapsClosed: 4, Claims: 8,
+		Unassigned: 1, Stale: 112, Reviews: 4, ReviewID: 4}
 	if counts != want {
 		t.Fatalf("counts = %+v, want %+v", counts, want)
 	}
@@ -104,7 +105,7 @@ func TestFileOrderDoesNotMatter(t *testing.T) {
 		}
 		return out
 	}
-	if !reflect.DeepEqual(values(0, 1, 2, 3), values(3, 2, 0, 1)) {
+	if !reflect.DeepEqual(values(0, 1, 2, 3, 4), values(4, 3, 2, 0, 1)) {
 		t.Error("golden records depend on file order")
 	}
 }

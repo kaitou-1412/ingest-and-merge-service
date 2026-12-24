@@ -75,6 +75,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/members", s.auth(s.search, readers...))
 	mux.HandleFunc("GET /v1/care-managers/{id}/worklist", s.auth(s.worklist, readers...))
 	mux.HandleFunc("GET /v1/status", s.auth(s.status, RoleCareManager, RoleReplay, RoleIngest))
+	mux.HandleFunc("PUT /v1/feeds/v2", s.auth(s.setV2, RoleIngest))
 	mux.HandleFunc("POST /v1/ingest/replay", s.auth(s.replay, RoleReplay, RoleIngest))
 	mux.HandleFunc("POST /v1/ingest/{kind}", s.auth(s.ingest, RoleIngest))
 	return s.observe(mux)
@@ -177,7 +178,7 @@ type memberView struct {
 	SourceIDs       []string   `json:"source_ids,omitempty"`
 	Conflicts       []string   `json:"merge_conflicts,omitempty"`
 	SnapshotDate    string     `json:"snapshot_date"`
-	Stale           bool       `json:"stale"`
+	Stale           bool       `json:"stale"` // not refreshed by v2 yet
 }
 
 // view applies the minimum-necessary rule. An agent gets what a call needs, and
@@ -185,7 +186,7 @@ type memberView struct {
 func (s *Server) view(m store.Member, role Role) memberView {
 	why := blockedReason(m)
 	v := memberView{ID: m.ID, DoNotContact: why != "", DoNotContactWhy: why,
-		SnapshotDate: m.SnapshotDate.Format("2006-01-02"), Stale: s.cfg.Now().Sub(m.SnapshotDate) > staleAfter}
+		SnapshotDate: m.SnapshotDate.Format("2006-01-02"), Stale: m.Stale}
 	if role == RoleAgent {
 		v.DoNotContactWhy = ""
 		if why == "" && len(m.OpenGaps) > 0 {
@@ -194,7 +195,7 @@ func (s *Server) view(m store.Member, role Role) memberView {
 		return v
 	}
 	v.FirstName, v.LastName, v.BirthYear, v.Phone = m.FirstName, m.LastName, m.BirthYear, formatPhone(m.Phone)
-	v.Language, v.CareManager, v.CareManagerID, v.RiskLevel = m.Language, m.CareManager, store.Slug(m.CareManager), m.RiskLevel
+	v.Language, v.CareManager, v.CareManagerID, v.RiskLevel = m.Language, m.CareManager, store.CareManagerID(m.CareManager), m.RiskLevel
 	v.OpenGaps, v.ClosedGaps, v.LastContact, v.LastOutcome = m.OpenGaps, m.ClosedGaps, m.LastContact, m.LastOutcome
 	v.Enrollment, v.SourceIDs, v.Conflicts = m.Enrollment, m.SourceIDs, m.Conflicts
 	return v
@@ -274,7 +275,7 @@ func (s *Server) worklist(w http.ResponseWriter, r *http.Request, c call) {
 		s.fail(w, err)
 		return
 	}
-	if id == "" || len(ms) == 0 {
+	if id == "" || (len(ms) == 0 && id != store.Unassigned) {
 		writeError(w, http.StatusNotFound, codeNotFound, "No such care manager.")
 		return
 	}
@@ -340,7 +341,7 @@ func (s *Server) replay(w http.ResponseWriter, r *http.Request, c call) {
 
 // LoadBundled ingests the embedded exports through the normal path.
 func (s *Server) LoadBundled(ctx context.Context, st *store.Store, tenant string) ([]store.Run, error) {
-	pages, err := fs.Glob(data.Files, tenant+"/members_page_*.json")
+	pages, err := fs.Glob(data.Files, tenant+"/members_*.json")
 	if err != nil {
 		return nil, err
 	}
@@ -372,12 +373,35 @@ func (s *Server) ingested(tenant string, run store.Run) {
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request, c call) {
-	counts, runs, err := c.store.Status(r.Context(), c.Tenant)
+	st, err := c.store.Status(r.Context(), c.Tenant)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tenant": c.Tenant, "counts": counts, "runs": runs})
+	writeJSON(w, http.StatusOK, struct {
+		Tenant string `json:"tenant"`
+		store.Status
+	}{c.Tenant, st})
+}
+
+// setV2 is the rollback switch: it takes effect at once, without a redeploy.
+func (s *Server) setV2(w http.ResponseWriter, r *http.Request, c call) {
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&body); err != nil || body.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "invalid_switch", `Send {"enabled": true} or {"enabled": false}.`)
+		return
+	}
+	changed, run, err := c.store.SetV2(r.Context(), c.Tenant, *body.Enabled, string(c.Role))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if changed {
+		s.cfg.Log.Warn("v2 feed switched", "tenant", c.Tenant, "v2_on", *body.Enabled, "role", c.Role, "run", run.ID, "golden_changed", run.GoldenChanged)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"v2_on": *body.Enabled, "changed": changed, "golden_changed": run.GoldenChanged})
 }
 
 func formatPhone(d string) string {

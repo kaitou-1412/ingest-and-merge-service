@@ -49,9 +49,15 @@ CREATE TABLE IF NOT EXISTS merge_audit (
   conflicts text[] NOT NULL, at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (tenant_id, id));
 
+-- Every flip of the v2 feed. The latest row is the current state; none means on.
+CREATE TABLE IF NOT EXISTS feed_flips (
+  tenant_id text NOT NULL, id bigint GENERATED ALWAYS AS IDENTITY, v2_on boolean NOT NULL,
+  role text NOT NULL, at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, id));
+
 DO $$ DECLARE t text; BEGIN
   FOREACH t IN ARRAY ARRAY['member_versions','claims','member_refs','golden_members',
-                           'merge_reviews','ingest_runs','dead_letters','merge_audit'] LOOP
+                           'merge_reviews','ingest_runs','dead_letters','merge_audit','feed_flips'] LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
     EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);

@@ -3,6 +3,7 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -65,9 +66,31 @@ type Counts struct {
 	OptedOut      int `json:"opted_out"`
 	GapsClosed    int `json:"gaps_closed_by_claims"`
 	Claims        int `json:"claims"`
-	Reviews       int `json:"merges_needing_review"`
+	Unassigned    int `json:"unassigned"` // on a worklist, but nobody's
+	Stale         int `json:"stale"`      // not refreshed by v2 yet
+	Reviews       int `json:"needs_review"`
+	ReviewID      int `json:"review_identity_mismatch"`
+	ReviewStatus  int `json:"review_enrollment_change"`
 	DeadLetters   int `json:"dead_letters"`
 }
+
+// Flip is one change of the v2 feed switch.
+type Flip struct {
+	V2On bool      `json:"v2_on"`
+	Role string    `json:"role"`
+	At   time.Time `json:"at"`
+}
+
+// Status is what the status page shows. It holds no member data.
+type Status struct {
+	Counts Counts `json:"counts"`
+	Runs   []Run  `json:"runs"`
+	V2On   bool   `json:"v2_on"`
+	Flips  []Flip `json:"v2_flips"`
+}
+
+// Unassigned is the care manager ID of members who have none.
+const Unassigned = "unassigned"
 
 // Open connects and applies the schema.
 func Open(ctx context.Context, url string, rules merge.Rules) (*Store, error) {
@@ -152,11 +175,7 @@ func (s *Store) ingest(ctx context.Context, tenant string, run *Run, inserts *pg
 		inserts.Queue(`INSERT INTO dead_letters (tenant_id, content_hash, kind, reason, raw)
 			VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, tenant, r.Hash, run.Kind, r.Reason, storable(string(r.Raw)))
 	}
-	err := s.tenantTx(ctx, tenant, func(tx pgx.Tx) error {
-		// One writer per tenant: concurrent replays queue here.
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, tenant); err != nil {
-			return err
-		}
+	err := s.writeTx(ctx, tenant, func(tx pgx.Tx) error {
 		if err := tx.SendBatch(ctx, inserts).Close(); err != nil {
 			return err
 		}
@@ -164,6 +183,43 @@ func (s *Store) ingest(ctx context.Context, tenant string, run *Run, inserts *pg
 		return s.rebuild(ctx, tx, tenant, run)
 	})
 	return *run, err
+}
+
+// writeTx allows one writer per tenant: concurrent replays queue here.
+func (s *Store) writeTx(ctx context.Context, tenant string, fn func(pgx.Tx) error) error {
+	return s.tenantTx(ctx, tenant, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, tenant); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+
+// SetV2 turns the v2 feed on or off and rebuilds. v2 pages are still stored
+// while it is off, so turning it back on loses nothing. Asking for the current
+// state changes and logs nothing.
+func (s *Store) SetV2(ctx context.Context, tenant string, on bool, role string) (changed bool, run Run, err error) {
+	run = Run{Kind: "v2_off", Status: "succeeded"}
+	if on {
+		run.Kind = "v2_on"
+	}
+	err = s.writeTx(ctx, tenant, func(tx pgx.Tx) error {
+		was, err := v2On(ctx, tx, tenant)
+		if err != nil || was == on {
+			return err
+		}
+		changed = true
+		if _, err := tx.Exec(ctx, `INSERT INTO feed_flips (tenant_id, v2_on, role) VALUES ($1,$2,$3)`, tenant, on, role); err != nil {
+			return err
+		}
+		return s.rebuild(ctx, tx, tenant, &run)
+	})
+	return changed, run, err
+}
+
+func v2On(ctx context.Context, tx pgx.Tx, tenant string) (on bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT v2_on FROM feed_flips WHERE tenant_id=$1 ORDER BY id DESC LIMIT 1), true)`, tenant).Scan(&on)
+	return on, err
 }
 
 // rebuild recomputes the tenant from stored versions and writes only what changed.
@@ -180,7 +236,11 @@ func (s *Store) rebuild(ctx context.Context, tx pgx.Tx, tenant string, run *Run)
 	if err != nil {
 		return err
 	}
-	res := merge.Build(records, claims, s.rules)
+	on, err := v2On(ctx, tx, tenant)
+	if err != nil {
+		return err
+	}
+	res := merge.Build(records, claims, s.rules, on)
 	changed, removed := diff(stored, res.Golden)
 	run.GoldenTotal, run.GoldenChanged = len(res.Golden), len(changed)+len(removed)
 	if err := insertRun(ctx, tx, tenant, run); err != nil {
@@ -239,7 +299,7 @@ func queueChange(b *pgx.Batch, tenant string, runID int64, c change) {
 		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		ON CONFLICT (tenant_id, primary_id) DO UPDATE SET record=excluded.record,
 		care_manager_id=excluded.care_manager_id, language=excluded.language, open_gaps=excluded.open_gaps, opted_out=excluded.opted_out`,
-		tenant, g.PrimaryID, g, Slug(g.CareManager), g.Language, nonNil(g.OpenGaps), g.OptOut)
+		tenant, g.PrimaryID, g, CareManagerID(g.CareManager), g.Language, nonNil(g.OpenGaps), g.OptOut)
 	for _, id := range g.SourceIDs {
 		b.Queue(`INSERT INTO member_refs (tenant_id, member_id, primary_id) VALUES ($1,$2,$3)
 			ON CONFLICT (tenant_id, member_id) DO UPDATE SET primary_id=excluded.primary_id`, tenant, id, g.PrimaryID)
@@ -307,31 +367,47 @@ func (s *Store) members(ctx context.Context, tenant, q string, args ...any) (out
 	return out, err
 }
 
-// Status returns totals and the most recent runs.
-func (s *Store) Status(ctx context.Context, tenant string) (c Counts, runs []Run, err error) {
+// Status returns totals, the most recent runs and the v2 switch history.
+func (s *Store) Status(ctx context.Context, tenant string) (st Status, err error) {
+	c := &st.Counts
 	err = s.tenantTx(ctx, tenant, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `SELECT
 			(SELECT count(*) FROM member_refs WHERE tenant_id=$1),
-			(SELECT count(*) FROM golden_members WHERE tenant_id=$1),
-			(SELECT count(*) FROM golden_members WHERE tenant_id=$1 AND jsonb_array_length(record->'SourceIDs')>1),
-			(SELECT count(*) FROM golden_members WHERE tenant_id=$1 AND opted_out),
-			(SELECT count(*) FROM golden_members, jsonb_array_elements(CASE jsonb_typeof(record->'ClosedGaps')
-				WHEN 'array' THEN record->'ClosedGaps' ELSE '[]' END) WHERE tenant_id=$1),
 			(SELECT count(*) FROM claims WHERE tenant_id=$1),
-			(SELECT count(*) FROM merge_reviews WHERE tenant_id=$1),
-			(SELECT count(*) FROM dead_letters WHERE tenant_id=$1)`, tenant).
-			Scan(&c.SourceIDs, &c.GoldenMembers, &c.MergedPeople, &c.OptedOut, &c.GapsClosed, &c.Claims, &c.Reviews, &c.DeadLetters); err != nil {
+			(SELECT count(*) FROM dead_letters WHERE tenant_id=$1),
+			count(*), count(*) FILTER (WHERE jsonb_array_length(record->'SourceIDs')>1),
+			count(*) FILTER (WHERE opted_out), count(*) FILTER (WHERE record->'Stale'='true'),
+			count(*) FILTER (WHERE care_manager_id='`+Unassigned+`' AND NOT opted_out
+				AND record->>'Enrollment'='active' AND cardinality(open_gaps)>0),
+			COALESCE(sum(CASE jsonb_typeof(record->'ClosedGaps') WHEN 'array' THEN jsonb_array_length(record->'ClosedGaps') END), 0)
+			FROM golden_members WHERE tenant_id=$1`, tenant).
+			Scan(&c.SourceIDs, &c.Claims, &c.DeadLetters, &c.GoldenMembers, &c.MergedPeople, &c.OptedOut, &c.Stale, &c.Unassigned, &c.GapsClosed); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT id, kind, status, received, inserted, duplicates, rejected, flagged,
-			golden_changed, golden_total, finished_at FROM ingest_runs WHERE tenant_id=$1 ORDER BY id DESC LIMIT 20`, tenant)
-		if err != nil {
+		if err := tx.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE reason=$2), count(*) FILTER (WHERE reason=$3)
+			FROM merge_reviews WHERE tenant_id=$1`, tenant, merge.ReviewIdentityMismatch, merge.ReviewEnrollment).
+			Scan(&c.Reviews, &c.ReviewID, &c.ReviewStatus); err != nil {
 			return err
 		}
-		runs, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Run])
+		if st.V2On, err = v2On(ctx, tx, tenant); err != nil {
+			return err
+		}
+		if st.Runs, err = collect[Run](ctx, tx, `SELECT id, kind, status, received, inserted, duplicates, rejected, flagged,
+			golden_changed, golden_total, finished_at FROM ingest_runs WHERE tenant_id=$1 ORDER BY id DESC LIMIT 20`, tenant); err != nil {
+			return err
+		}
+		st.Flips, err = collect[Flip](ctx, tx, `SELECT v2_on, role, at FROM feed_flips WHERE tenant_id=$1 ORDER BY id DESC LIMIT 20`, tenant)
 		return err
 	})
-	return c, runs, err
+	return st, err
+}
+
+func collect[T any](ctx context.Context, tx pgx.Tx, q, tenant string) ([]T, error) {
+	rows, err := tx.Query(ctx, q, tenant)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[T])
 }
 
 func loadJSON[T any](ctx context.Context, tx pgx.Tx, q, tenant string) ([]T, error) {
@@ -366,6 +442,9 @@ var nonSlug = regexp.MustCompile(`[^a-z0-9]+`)
 func Slug(s string) string {
 	return strings.Trim(nonSlug.ReplaceAllString(strings.ToLower(s), "-"), "-")
 }
+
+// CareManagerID gives members without a care manager a list of their own.
+func CareManagerID(name string) string { return cmp.Or(Slug(name), Unassigned) }
 
 // SafeError describes an error without values that could hold PHI: Postgres
 // puts the offending row in its messages, so only the SQLSTATE is kept.

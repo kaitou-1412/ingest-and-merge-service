@@ -17,7 +17,7 @@ func TestPagination(t *testing.T) {
 	c := setup(t)
 	tok := c.login("demo-lakeshore-care-manager")
 	seen, path := map[any]bool{}, "/v1/members?limit=50"
-	for _, want := range []float64{50, 50, 12} {
+	for _, want := range []float64{50, 50, 13} {
 		_, out := c.do("GET", path, tok, "")
 		if out["count"] != want {
 			t.Fatalf("%s: count %v, want %v", path, out["count"], want)
@@ -31,7 +31,7 @@ func TestPagination(t *testing.T) {
 			path = "/v1/members?limit=50&offset=100"
 		}
 	}
-	if len(seen) != 112 {
+	if len(seen) != 113 {
 		t.Errorf("pages covered %d members", len(seen))
 	}
 }
@@ -69,7 +69,7 @@ func TestStatusAndMetrics(t *testing.T) {
 		}
 		return w.Body.String()
 	}
-	if page := get("/"); !strings.Contains(page, "<dd>112</dd>") || strings.Contains(strings.ToLower(page), "northfield") {
+	if page := get("/"); !strings.Contains(page, "<dd>113</dd>") || strings.Contains(strings.ToLower(page), "northfield") {
 		t.Error("the public page must show Lakeshore counts and no other tenant")
 	}
 	if m := get("/metrics"); !strings.Contains(m, "# TYPE ims_ingest_runs_total counter\n") || strings.Contains(m, "lakeshore") {
@@ -118,8 +118,9 @@ func TestDatabaseOutage(t *testing.T) {
 		{"GET", "/v1/care-managers/ito-m/worklist", "care", 500},
 		{"POST", "/v1/ingest/members", "ingest", 500},
 		{"POST", "/v1/ingest/replay", "ingest", 500},
+		{"PUT", "/v1/feeds/v2", "ingest", 500},
 	} {
-		code, out := c.do(tt.method, tt.path, tokens[tt.who], newMember)
+		code, out := c.do(tt.method, tt.path, tokens[tt.who], `{"enabled":false,"snapshot_date":"2026-12-16","data":[]}`)
 		if code != tt.want {
 			t.Errorf("%s: %d, want %d", tt.path, code, tt.want)
 		}

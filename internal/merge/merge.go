@@ -27,8 +27,10 @@ type Record struct {
 	LastOutcome  string
 	OptOut       bool
 	Enrollment   string
-	SnapshotDate time.Time
-	Hash         string // content hash; the final, arbitrary but fixed, tie-break
+	SnapshotDate time.Time  // for v2, the day of UpdatedAt
+	V2           bool       `json:",omitempty"`
+	UpdatedAt    *time.Time `json:",omitempty"` // when the source last changed the record; v2 only
+	Hash         string     // content hash; the final, arbitrary but fixed, tie-break
 }
 
 // Claim is one normalised claim.
@@ -74,6 +76,7 @@ type Golden struct {
 	OptOut       bool
 	Enrollment   string
 	SnapshotDate time.Time
+	Stale        bool     // not refreshed by v2 yet
 	Conflicts    []string // fields on which the merged source IDs disagree
 }
 
@@ -89,34 +92,40 @@ type Result struct {
 	Reviews []Review
 }
 
-// Build computes every golden record for one tenant.
-func Build(records []Record, claims []Claim, rules Rules) Result {
+// Build computes every golden record for one tenant. With v2 off, details come
+// from v1 alone, but anything v2 has blocked stays blocked.
+func Build(records []Record, claims []Claim, rules Rules, v2On bool) Result {
 	versions := map[string][]Record{}
 	for _, r := range records {
 		versions[r.MemberID] = append(versions[r.MemberID], r)
 	}
-	current := make([]Record, 0, len(versions))
-	for _, vs := range versions {
-		current = append(current, consolidate(vs))
-	}
-	slices.SortFunc(current, func(a, b Record) int { return cmp.Compare(a.MemberID, b.MemberID) })
+	v1 := newView(versions, claims, rules, false)
+	both := newView(versions, claims, rules, true)
+	blocked := findBlocks(versions, v1, both)
 
-	clusters, reviews := match(current)
-	res := Result{Reviews: reviews}
-	for _, c := range clusters {
-		var all []Record
-		for _, r := range c {
-			all = append(all, versions[r.MemberID]...)
+	// Reviews describe the data, not the switch, so they always cover both feeds.
+	res := Result{Golden: v1.golden, Reviews: both.reviews}
+	for i := range both.golden {
+		if g := &both.golden[i]; blocked.apply(g) {
+			res.Reviews = append(res.Reviews, Review{SourceIDs: g.SourceIDs, Reason: ReviewEnrollment})
 		}
-		res.Golden = append(res.Golden, golden(c, all, claims, rules))
 	}
-	slices.SortFunc(res.Golden, func(a, b Golden) int { return cmp.Compare(a.PrimaryID, b.PrimaryID) })
+	for i := range v1.golden {
+		blocked.apply(&v1.golden[i])
+	}
+	if v2On {
+		res.Golden = both.golden
+	}
+	slices.SortFunc(res.Reviews, func(a, b Review) int {
+		return cmp.Or(slices.Compare(a.SourceIDs, b.SourceIDs), cmp.Compare(a.Reason, b.Reason))
+	})
 	return res
 }
 
-// consolidate returns the most recent record with its blanks filled from older
-// ones, so a blank never overwrites a value. The last outcome is not filled: it
-// belongs to the last contact.
+// consolidate returns the current record with its blanks filled from older
+// ones, so a blank never overwrites a value. Two things have their own rule:
+// the last contact is an event, so the newest one wins from either feed; and
+// risk stays as v1 stated it, so call order does not shift at cutover.
 func consolidate(rs []Record) Record {
 	byRecency := slices.Clone(rs)
 	slices.SortFunc(byRecency, func(a, b Record) int { return compareRecency(b, a) })
@@ -131,19 +140,41 @@ func consolidate(rs []Record) Record {
 		out.CareManager = cmp.Or(out.CareManager, r.CareManager)
 		out.RiskLevel = cmp.Or(out.RiskLevel, r.RiskLevel)
 		out.Enrollment = cmp.Or(out.Enrollment, r.Enrollment)
+		if compareTimes(r.LastContact, out.LastContact) > 0 {
+			out.LastContact, out.LastOutcome = r.LastContact, r.LastOutcome
+		}
+	}
+	for _, r := range byRecency {
+		if !r.V2 && r.RiskLevel != "" {
+			out.RiskLevel = r.RiskLevel
+			break
+		}
 	}
 	return out
 }
 
-// compareRecency orders by event time, then snapshot, then two fixed
-// tie-breaks. A record with no contact time never beats one that has it.
+// compareRecency orders by version, then by last contact and two fixed
+// tie-breaks. Contact time only separates v1 records of the same snapshot,
+// which carry nothing better.
 func compareRecency(a, b Record) int {
 	return cmp.Or(
+		compareVersion(a, b),
 		compareTimes(a.LastContact, b.LastContact),
-		a.SnapshotDate.Compare(b.SnapshotDate),
 		cmp.Compare(a.MemberID, b.MemberID),
 		cmp.Compare(a.Hash, b.Hash),
 	)
+}
+
+// compareVersion says which record states newer facts. v1 has no update time,
+// so any v2 record beats it, however late the v1 record arrives.
+func compareVersion(a, b Record) int {
+	if a.V2 != b.V2 {
+		if a.V2 {
+			return 1
+		}
+		return -1
+	}
+	return cmp.Or(compareTimes(a.UpdatedAt, b.UpdatedAt), a.SnapshotDate.Compare(b.SnapshotDate))
 }
 
 func compareTimes(a, b *time.Time) int {
@@ -179,9 +210,6 @@ func match(current []Record) (clusters [][]Record, reviews []Review) {
 		c, r := resolve(block)
 		clusters, reviews = append(clusters, c...), append(reviews, r...)
 	}
-	slices.SortFunc(reviews, func(a, b Review) int {
-		return cmp.Or(slices.Compare(a.SourceIDs, b.SourceIDs), cmp.Compare(a.Reason, b.Reason))
-	})
 	return clusters, reviews
 }
 
@@ -198,10 +226,10 @@ func resolve(block []Record) (clusters [][]Record, reviews []Review) {
 		for _, r := range group {
 			clusters = append(clusters, []Record{r})
 		}
-		reviews = append(reviews, Review{SourceIDs: ids(group), Reason: "ambiguous_first_name"})
+		reviews = append(reviews, Review{SourceIDs: ids(group), Reason: ReviewAmbiguousName})
 	}
 	if len(groups) > 1 {
-		reviews = append(reviews, Review{SourceIDs: ids(block), Reason: "same_last_name_birth_year_phone"})
+		reviews = append(reviews, Review{SourceIDs: ids(block), Reason: ReviewPossibleSame})
 	}
 	return clusters, reviews
 }
@@ -242,35 +270,29 @@ func allPairsMatch(rs []Record) bool {
 	return true
 }
 
-// golden merges one person. current holds the latest version per source ID;
-// all holds every version ever received, which is what makes opt-out sticky.
-func golden(current, all []Record, claims []Claim, rules Rules) Golden {
-	top := consolidate(current)
+// golden merges one person. current holds one record per source ID; used holds
+// every version that may supply details.
+func golden(current, used []Record, claims []Claim, rules Rules) Golden {
+	top := consolidate(used)
 	g := Golden{
 		SourceIDs: ids(current), FirstName: top.FirstName, LastName: top.LastName, Sex: top.Sex,
 		BirthYear: top.BirthYear, Language: top.Language, Phone: top.Phone, CareManager: top.CareManager,
 		RiskLevel: top.RiskLevel, LastContact: top.LastContact, LastOutcome: top.LastOutcome, Enrollment: top.Enrollment,
+		SnapshotDate: top.SnapshotDate, Stale: !top.V2, Conflicts: conflicts(current),
 	}
 	g.PrimaryID = g.SourceIDs[0]
-	for _, r := range all {
-		g.OptOut = g.OptOut || r.OptOut
-		if r.SnapshotDate.After(g.SnapshotDate) {
-			g.SnapshotDate = r.SnapshotDate
-		}
-	}
-	g.OpenGaps, g.ClosedGaps = gaps(g.SourceIDs, all, claims, rules)
-	g.Conflicts = conflicts(current)
+	g.OpenGaps, g.ClosedGaps = gaps(g.SourceIDs, used, claims, rules)
 	return g
 }
 
-// gaps uses its own clock: the source states gaps as of the snapshot date, not
-// the last contact. Disagreement within one snapshot leaves the gap open, since
-// a missed call costs more than an extra one. Claims in the snapshot's measure
-// year then close gaps, whichever of the person's IDs they arrived under.
-func gaps(sourceIDs []string, all []Record, claims []Claim, rules Rules) (open, closed []string) {
-	listed, snapshot := newestGaps(all)
+// gaps takes the newest stated list: by update time in v2, by snapshot in v1.
+// Lists of equal age that disagree leave the gap open, since a missed call
+// costs more than an extra one. Claims in the list's measure year then close
+// gaps, whichever of the person's IDs they arrived under.
+func gaps(sourceIDs []string, used []Record, claims []Claim, rules Rules) (open, closed []string) {
+	listed, year := newestGaps(used)
 	for _, m := range listed {
-		if closedByClaim(m, sourceIDs, snapshot.Year(), claims, rules) {
+		if closedByClaim(m, sourceIDs, year, claims, rules) {
 			closed = append(closed, m)
 		} else {
 			open = append(open, m)
@@ -279,20 +301,27 @@ func gaps(sourceIDs []string, all []Record, claims []Claim, rules Rules) (open, 
 	return open, closed
 }
 
-// newestGaps returns every gap listed in the newest snapshot that has a gap
-// list. A missing list means unknown, so the previous one still stands.
-func newestGaps(all []Record) (listed []string, snapshot time.Time) {
-	for _, r := range all {
-		if r.OpenGaps == nil || r.SnapshotDate.Before(snapshot) {
+// newestGaps skips records without a gap list. A missing list means unknown, so
+// the previous one still stands.
+func newestGaps(used []Record) (listed []string, year int) {
+	var newest *Record
+	for _, r := range used {
+		if r.OpenGaps == nil {
 			continue
 		}
-		if r.SnapshotDate.After(snapshot) {
-			listed, snapshot = nil, r.SnapshotDate
+		age := 1
+		if newest != nil {
+			age = compareVersion(r, *newest)
 		}
-		listed = append(listed, r.OpenGaps...)
+		if age > 0 {
+			listed, newest, year = nil, &r, r.SnapshotDate.Year()
+		}
+		if age >= 0 {
+			listed = append(listed, r.OpenGaps...)
+		}
 	}
 	slices.Sort(listed)
-	return slices.Compact(listed), snapshot
+	return slices.Compact(listed), year
 }
 
 func closedByClaim(measure string, sourceIDs []string, year int, claims []Claim, rules Rules) bool {

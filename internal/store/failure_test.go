@@ -27,7 +27,7 @@ func TestFailedIngestLeavesNothingBehind(t *testing.T) {
 		{"member_id":"A2","first_name":"William","last_name":"T","birth_year":1950,"phone":"8045550100","open_gaps":[]},
 		{"member_id":"A3","first_name":"Ann","last_name":"T","birth_year":1950,"phone":"8045550100","open_gaps":[]}, {}]}`)
 	for _, table := range []string{"member_versions", "claims", "member_refs", "golden_members",
-		"merge_reviews", "ingest_runs", "dead_letters", "merge_audit"} {
+		"merge_reviews", "ingest_runs", "dead_letters", "merge_audit", "feed_flips"} {
 		t.Run(table, func(t *testing.T) {
 			rename := func(from, to string) {
 				if _, err := s.pool.Exec(context.Background(), "ALTER TABLE "+from+" RENAME TO "+to); err != nil {
@@ -62,9 +62,9 @@ func TestUnusablePageIsRecordedAsFailed(t *testing.T) {
 			t.Errorf("err = %v", err)
 		}
 	}
-	_, runs, err := s.Status(t.Context(), "lakeshore")
-	if err != nil || len(runs) != 2 || runs[0].Status != "failed" {
-		t.Errorf("runs = %+v, %v", runs, err)
+	st, err := s.Status(t.Context(), "lakeshore")
+	if err != nil || len(st.Runs) != 2 || st.Runs[0].Status != "failed" {
+		t.Errorf("runs = %+v, %v", st.Runs, err)
 	}
 	s.Close()
 	if _, err := s.IngestClaims(t.Context(), "lakeshore", []byte(`{}`)); err == nil || errors.Is(err, source.ErrPage) {

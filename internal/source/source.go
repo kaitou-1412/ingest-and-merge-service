@@ -39,20 +39,32 @@ type Rejected struct {
 // ErrPage means the whole page is unusable.
 var ErrPage = errors.New("invalid page")
 
-var errNoData = fmt.Errorf("%w: expected an object with a data array", ErrPage)
+var errNoData = fmt.Errorf("%w: expected an object with a data (v1) or members (v2) array", ErrPage)
 
 const (
 	day             = "2006-01-02"
 	missingMemberID = "missing_member_id"
 )
 
-// ParseMembers reads one page of GET /v1/members.
+// ParseMembers reads one member page of either API version. v1 pages carry no
+// apiVersion; any version we do not know is refused, not guessed at.
 func ParseMembers(body []byte) ([]Member, []Rejected, error) {
 	var page struct {
+		APIVersion   any               `json:"apiVersion"`
 		SnapshotDate string            `json:"snapshot_date"`
 		Data         []json.RawMessage `json:"data"`
+		Members      []json.RawMessage `json:"members"`
 	}
-	if err := json.Unmarshal(body, &page); err != nil || page.Data == nil {
+	if err := json.Unmarshal(body, &page); err != nil {
+		return nil, nil, errNoData
+	}
+	switch {
+	case page.APIVersion == "2" && page.Members != nil:
+		ms, bad := parseEach(page.Members, "v2", parseMemberV2)
+		return ms, bad, nil
+	case page.APIVersion != nil && page.APIVersion != "2":
+		return nil, nil, fmt.Errorf("%w: unsupported apiVersion", ErrPage)
+	case page.APIVersion != nil || page.Data == nil:
 		return nil, nil, errNoData
 	}
 	snapshot, err := time.Parse(day, page.SnapshotDate)
@@ -106,7 +118,7 @@ func parseMember(f fields, hash string, snapshot time.Time) (Member, string) {
 		Phone:        Phone(f.text("phone")),
 		CareManager:  f.text("care_manager"),
 		RiskLevel:    f.text("risk_level"),
-		LastOutcome:  strings.ToLower(f.text("last_contact_outcome")),
+		LastOutcome:  outcome(f.text("last_contact_outcome")),
 		Enrollment:   strings.ToLower(f.text("enrollment_status")),
 		SnapshotDate: snapshot,
 		Hash:         hash,
@@ -114,21 +126,30 @@ func parseMember(f fields, hash string, snapshot time.Time) (Member, string) {
 	if m.MemberID == "" {
 		return m, missingMemberID
 	}
-	flag := func(ok bool, issue string) {
-		if !ok {
-			m.Issues = append(m.Issues, issue)
-		}
-	}
 	var ok bool
 	m.BirthYear, ok = birthYear(f.text("birth_year"))
-	flag(ok, "invalid_birth_year")
+	m.flag(ok, "invalid_birth_year")
 	m.LastContact, ok = instant(f.text("last_contact_at"))
-	flag(ok, "invalid_last_contact_at")
+	m.flag(ok, "invalid_last_contact_at")
 	m.OpenGaps, ok = gapList(f["open_gaps"])
-	flag(ok, "invalid_open_gaps")
+	m.flag(ok, "invalid_open_gaps")
 	m.OptOut, ok = OptOut(f.text("outreach_opt_out"))
-	flag(ok, "unrecognised_opt_out")
+	if f["outreach_opt_out"] == nil {
+		m.OptOut, ok = true, false // blank means no preference; absent means we cannot tell
+	}
+	m.flag(ok, "unrecognised_opt_out")
 	return m, ""
+}
+
+func (m *Member) flag(ok bool, issue string) {
+	if !ok {
+		m.Issues = append(m.Issues, issue)
+	}
+}
+
+// outcome gives both feeds one spelling: v2 sends "wrong number".
+func outcome(s string) string {
+	return strings.ReplaceAll(strings.ToLower(s), " ", "_")
 }
 
 func parseClaim(f fields, hash string) (Claim, string) {

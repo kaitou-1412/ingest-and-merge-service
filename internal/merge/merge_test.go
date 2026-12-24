@@ -42,7 +42,7 @@ func rec(id, first string, edit ...func(*merge.Record)) merge.Record {
 }
 
 func build(rs []merge.Record, cs ...merge.Claim) merge.Result {
-	return merge.Build(rs, cs, merge.DefaultRules)
+	return merge.Build(rs, cs, merge.DefaultRules, true)
 }
 
 func TestMatching(t *testing.T) {

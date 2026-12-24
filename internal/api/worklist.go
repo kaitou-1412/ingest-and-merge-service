@@ -6,12 +6,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kaitou-1412/ingest-and-merge-service/internal/merge"
 	"github.com/kaitou-1412/ingest-and-merge-service/internal/store"
 )
 
 const (
 	recentlyReached = 7 * 24 * time.Hour
-	staleAfter      = 24 * time.Hour
 )
 
 var riskRank = map[string]int{"very high": 4, "high": 3, "moderate": 2, "low": 1}
@@ -21,7 +21,9 @@ func blockedReason(m store.Member) string {
 	switch {
 	case m.OptOut:
 		return "opted_out"
-	case m.Enrollment != "active":
+	case m.Enrollment == merge.Deceased:
+		return "deceased"
+	case m.Enrollment != merge.Active:
 		return "enrollment_not_active"
 	}
 	return ""

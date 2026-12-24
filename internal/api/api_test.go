@@ -81,7 +81,7 @@ func (c client) login(key string) string {
 func TestWorklistsCoverEachContactablePersonOnce(t *testing.T) {
 	c := setup(t)
 	tok := c.login("demo-lakeshore-care-manager")
-	want := map[string]int{"farouk-s": 19, "gomez-l": 19, "jackson-d": 18, "ito-m": 14, "dube-n": 12, "chandra-p": 11}
+	want := map[string]int{"unassigned": 1, "farouk-s": 17, "gomez-l": 19, "jackson-d": 18, "ito-m": 14, "dube-n": 12, "chandra-p": 11}
 	seen, excluded := map[string]bool{}, map[string]int{}
 	for id, n := range want {
 		code, out := c.do("GET", "/v1/care-managers/"+id+"/worklist", tok, "")
@@ -100,7 +100,7 @@ func TestWorklistsCoverEachContactablePersonOnce(t *testing.T) {
 			excluded[k] += int(v.(float64))
 		}
 	}
-	if len(seen) != 93 || fmt.Sprint(excluded) != "map[enrollment_not_active:2 no_open_gaps:1 opted_out:16]" {
+	if len(seen) != 92 || fmt.Sprint(excluded) != "map[deceased:1 enrollment_not_active:2 no_open_gaps:1 opted_out:17]" {
 		t.Errorf("%d people listed, excluded %v", len(seen), excluded)
 	}
 }
@@ -138,7 +138,7 @@ func TestAgentsGetMinimumFieldsAndNoOptOuts(t *testing.T) {
 	tok := c.login("demo-lakeshore-agent")
 	allowed := "id first_name phone preferred_language open_gaps do_not_contact snapshot_date stale"
 	code, out := c.do("GET", "/v1/members?limit=200", tok, "")
-	if code != 200 || out["count"].(float64) != 93 { // 112 less 16 opted out, 2 pending and 1 with no open gap
+	if code != 200 || out["count"].(float64) != 92 { // 113 less 17 opted out, 1 deceased, 2 pending and 1 with no open gap
 		t.Fatalf("status %d, count %v", code, out["count"])
 	}
 	for _, m := range out["members"].([]any) {
@@ -218,11 +218,11 @@ func TestReplayEndpointReportsNoChanges(t *testing.T) {
 	c := setup(t)
 	code, out := c.do("POST", "/v1/ingest/replay", c.login("demo-lakeshore-replay"), "")
 	runs, _ := out["runs"].([]any)
-	if code != 200 || len(runs) != 4 {
+	if code != 200 || len(runs) != 5 {
 		t.Fatalf("%d %v", code, out)
 	}
 	for _, r := range runs {
-		if m := r.(map[string]any); m["inserted"] != 0.0 || m["golden_changed"] != 0.0 || m["golden_total"] != 112.0 {
+		if m := r.(map[string]any); m["inserted"] != 0.0 || m["golden_changed"] != 0.0 || m["golden_total"] != 113.0 {
 			t.Errorf("replay changed data: %v", m)
 		}
 	}

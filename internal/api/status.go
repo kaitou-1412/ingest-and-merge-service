@@ -33,13 +33,18 @@ th:nth-child(-n+3),td:nth-child(-n+3){text-align:left}
 <div><dt>Opted out</dt><dd>{{.C.OptedOut}}</dd></div>
 <div><dt>Gaps closed by claims</dt><dd>{{.C.GapsClosed}}</dd></div>
 <div><dt>Claims</dt><dd>{{.C.Claims}}</dd></div>
-<div><dt>Merges needing review</dt><dd>{{.C.Reviews}}</dd></div>
+<div><dt>Unassigned, need a care manager</dt><dd>{{.C.Unassigned}}</dd></div>
+<div><dt>Stale, not in v2 yet</dt><dd>{{.C.Stale}}</dd></div>
+<div><dt>Needs review</dt><dd>{{.C.Reviews}}</dd><small>{{.C.ReviewID}} ID mismatch · {{.C.ReviewStatus}} enrollment change</small></div>
 <div><dt>Dead letters</dt><dd>{{.C.DeadLetters}}</dd></div>
 </dl>
-<h2>Latest ingest runs</h2>
+<h2>Source feed</h2>
+<p>v2 is <strong>{{if .S.V2On}}on{{else}}off: worklists use v1 data; v2 opt-outs and deceased flags still apply{{end}}</strong>.</p>
+{{if .S.Flips}}<ul>{{range .S.Flips}}<li>{{.At.UTC.Format "2006-01-02 15:04:05"}} UTC: turned {{if .V2On}}on{{else}}off{{end}} by {{.Role}} key</li>{{end}}</ul>{{else}}<p>The switch has never been used.</p>{{end}}
+<h2>Latest runs</h2>
 <div class="scroll"><table><thead><tr><th>Finished (UTC)</th><th>Kind</th><th>Status</th><th>Received</th><th>New</th>
 <th>Duplicates</th><th>Rejected</th><th>Flagged</th><th>Golden changed</th><th>Golden total</th></tr></thead><tbody>
-{{range .Runs}}<tr><td>{{.FinishedAt.UTC.Format "2006-01-02 15:04:05"}}</td><td>{{.Kind}}</td><td>{{.Status}}</td>
+{{range .S.Runs}}<tr><td>{{.FinishedAt.UTC.Format "2006-01-02 15:04:05"}}</td><td>{{.Kind}}</td><td>{{.Status}}</td>
 <td>{{.Received}}</td><td>{{.Inserted}}</td><td>{{.Duplicates}}</td><td>{{.Rejected}}</td><td>{{.Flagged}}</td>
 <td>{{.GoldenChanged}}</td><td>{{.GoldenTotal}}</td></tr>{{end}}</tbody></table></div>
 {{else}}<p>The service is starting. Refresh in a few seconds.</p>{{end}}
@@ -49,16 +54,16 @@ th:nth-child(-n+3),td:nth-child(-n+3){text-align:left}
 func (s *Server) statusPage(w http.ResponseWriter, r *http.Request) {
 	var v struct {
 		Ready bool
+		S     store.Status
 		C     store.Counts
-		Runs  []store.Run
 	}
 	if st := s.store.Load(); st != nil {
 		var err error
-		if v.C, v.Runs, err = st.Status(r.Context(), PublicTenant); err != nil {
+		if v.S, err = st.Status(r.Context(), PublicTenant); err != nil {
 			s.fail(w, err)
 			return
 		}
-		v.Ready = true
+		v.Ready, v.C = true, v.S.Counts
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
