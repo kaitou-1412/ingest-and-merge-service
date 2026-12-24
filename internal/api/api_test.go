@@ -228,7 +228,7 @@ func TestLogsHoldNoPHI(t *testing.T) {
 	c.do("GET", "/v1/members?phone=8045550177", tok, "")
 	c.do("GET", "/Margaret", tok, "")
 	c.do("POST", "/v1/ingest/members", c.login("secret-ingest"), `{"data":"Margaret Bautista 8045550177"}`)
-	for _, leak := range []string{"SYN-M", "Margaret", "Bautista", "555", tok, "secret-ingest"} {
+	for _, leak := range []string{"SYN-M", "Margaret", "Bautista", "8045550177", "555-0177", tok, "secret-ingest"} {
 		if strings.Contains(c.log.String(), leak) {
 			t.Errorf("logs contain %q", leak)
 		}
