@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: ingest-and-merge-service
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: TOKEN_SECRET
+        generateValue: true
+      - key: LAKESHORE_INGEST_KEY
+        generateValue: true
