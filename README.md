@@ -38,6 +38,7 @@ These keys are public on purpose. The key that can post new data is not in this 
 | `GET /v1/care-managers/{id}/worklist` | Prioritised worklist, e.g. `farouk-s` |
 | `GET /v1/care-managers/unassigned/worklist` | Members with an open gap but no care manager |
 | `POST /v1/ingest/members`, `/v1/ingest/claims` | Ingest one page. Member pages may be v1 or v2 |
+| `GET /v1/reviews` | Cases a person must decide: source IDs and reason |
 | `PUT /v1/feeds/v2` | Rollback switch, `{"enabled": false}`. Needs the private ingest key |
 | `POST /v1/ingest/replay` | Re-ingest the bundled files |
 | `GET /v1/status`, `GET /` | Runs and counts (JSON for your tenant, public HTML for Lakeshore) |
@@ -81,7 +82,7 @@ With all three set, every file has at least 90% coverage. No function has a cogn
 ## How records merge
 
 - **Same person:** equal last name, birth year and phone, a matching or known-nickname first name, and no conflict on sex.
-  Every pair in a group must match, so "Pat" cannot join a Patricia to a Patrick. Near misses go to `merge_reviews`.
+  Every pair in a group must match, so "Pat" cannot join a Patricia to a Patrick. Near misses go to `GET /v1/reviews`.
 - **Conflicts:** v2 beats v1, then the newest `sourceUpdatedAt` wins. v1 has no update time, so v1 records are ordered by snapshot,
   then by last contact. Blanks never overwrite a value, whether from the same source ID or a duplicate.
 - **Last contact:** an event, not a version, so the newest one wins from either feed.
@@ -98,7 +99,9 @@ record as v1 (`internal/source/v2.go`), and the two-feed rules live in `internal
 - **Nothing blocked becomes contactable.** An opt-out or deceased status from either feed is final, and `granted` clears nothing. If v1
   says `pending` and v2 says `active`, the member stays blocked and is flagged. A missing or unclear consent field blocks outreach.
 - **Same ID, different person.** All 4 IDs in both sample feeds have a different name, birth year and phone in v2. If first name, birth
-  year or sex conflicts, v1 keeps the ID, the v2 details are held for review, and v2's blocks still apply.
+  year or sex conflicts, v1 keeps the ID, the v2 details are held for review, and v2's blocks still apply, also to
+  the same person under another ID.
+- **People merged in v1 stay merged** when v2 changes a phone or last name. Only a conflicting first name, birth year or sex splits them.
 - **Call order does not move.** Members known from v1 keep their v1 risk level.
 - **Nobody is dropped.** Members not in v2 yet stay on their list, marked `stale`. The status page counts stale, unassigned and review cases.
 - **Rollback switch.** Turning v2 off returns worklists to v1 details at once, while v2's blocks stay. Every flip is logged and shown on

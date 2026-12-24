@@ -402,6 +402,21 @@ func (s *Store) Status(ctx context.Context, tenant string) (st Status, err error
 	return st, err
 }
 
+// Review is a case waiting for a person to decide. It holds IDs, not details.
+type Review struct {
+	Reason    string   `json:"reason"`
+	SourceIDs []string `json:"source_ids"`
+}
+
+// Reviews lists every open case.
+func (s *Store) Reviews(ctx context.Context, tenant string) (out []Review, err error) {
+	err = s.tenantTx(ctx, tenant, func(tx pgx.Tx) error {
+		out, err = collect[Review](ctx, tx, `SELECT reason, source_ids FROM merge_reviews WHERE tenant_id=$1 ORDER BY reason, source_ids`, tenant)
+		return err
+	})
+	return out, err
+}
+
 func collect[T any](ctx context.Context, tx pgx.Tx, q, tenant string) ([]T, error) {
 	rows, err := tx.Query(ctx, q, tenant)
 	if err != nil {

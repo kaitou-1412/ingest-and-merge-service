@@ -75,6 +75,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/members", s.auth(s.search, readers...))
 	mux.HandleFunc("GET /v1/care-managers/{id}/worklist", s.auth(s.worklist, readers...))
 	mux.HandleFunc("GET /v1/status", s.auth(s.status, RoleCareManager, RoleReplay, RoleIngest))
+	mux.HandleFunc("GET /v1/reviews", s.auth(s.reviews, RoleCareManager, RoleIngest))
 	mux.HandleFunc("PUT /v1/feeds/v2", s.auth(s.setV2, RoleIngest))
 	mux.HandleFunc("POST /v1/ingest/replay", s.auth(s.replay, RoleReplay, RoleIngest))
 	mux.HandleFunc("POST /v1/ingest/{kind}", s.auth(s.ingest, RoleIngest))
@@ -382,6 +383,15 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request, c call) {
 		Tenant string `json:"tenant"`
 		store.Status
 	}{c.Tenant, st})
+}
+
+func (s *Server) reviews(w http.ResponseWriter, r *http.Request, c call) {
+	list, err := c.store.Reviews(r.Context(), c.Tenant)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"count": len(list), "reviews": list})
 }
 
 // setV2 is the rollback switch: it takes effect at once, without a redeploy.

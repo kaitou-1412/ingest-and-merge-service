@@ -114,6 +114,7 @@ func TestDatabaseOutage(t *testing.T) {
 		{"GET", "/", "care", 500},
 		{"GET", "/v1/status", "care", 500},
 		{"GET", "/v1/members", "care", 500},
+		{"GET", "/v1/reviews", "care", 500},
 		{"GET", "/v1/members/x", "care", 500},
 		{"GET", "/v1/care-managers/ito-m/worklist", "care", 500},
 		{"POST", "/v1/ingest/members", "ingest", 500},

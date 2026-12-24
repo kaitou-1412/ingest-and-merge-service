@@ -46,3 +46,17 @@ func TestMissingV1OptOutBlocks(t *testing.T) {
 		t.Errorf("absent = %v, blank = %v; want blocked, not blocked", ms[0].OptOut, ms[1].OptOut)
 	}
 }
+
+// An unreadable list read as "no gaps" would take the member off their list.
+func TestUnreadableGapsAreUnknownNotNone(t *testing.T) {
+	for _, page := range []string{
+		`{"snapshot_date":"2026-12-16","data":[{"member_id":"A","outreach_opt_out":"N","open_gaps":[{"measure":"CBP"}]}]}`,
+		`{"apiVersion":"2","members":[{"memberId":"A","gaps":["CBP"]}]}`,
+		`{"apiVersion":"2","members":[{"memberId":"A"}]}`,
+	} {
+		ms, _, err := ParseMembers([]byte(page))
+		if err != nil || ms[0].OpenGaps != nil || !strings.Contains(strings.Join(ms[0].Issues, " "), "invalid_open_gaps") {
+			t.Errorf("%s: gaps %#v, issues %v, %v", page, ms[0].OpenGaps, ms[0].Issues, err)
+		}
+	}
+}

@@ -67,25 +67,13 @@ func revoked(s string) (optedOut, recognised bool) {
 	return true, false
 }
 
-// gapStatuses returns the open measures, and nil when there is no usable list.
-// A gap with an unknown status stays open and is flagged.
-func gapStatuses(v any) (open []string, ok bool) {
-	list, isList := v.([]any)
-	if !isList {
-		return nil, false
-	}
-	open, ok = []string{}, true
-	for _, item := range list {
+// gapStatuses reads v2 gaps. A gap with an unknown status stays open and is
+// flagged.
+func gapStatuses(v any) ([]string, bool) {
+	return readGaps(v, func(item any) (measure string, open, ok bool) {
 		gap, _ := item.(map[string]any)
-		measure, status := strings.ToUpper(text(gap["measure"])), strings.ToLower(text(gap["status"]))
-		if measure == "" {
-			ok = false
-			continue
-		}
-		if status != "closed" {
-			open = append(open, measure)
-		}
-		ok = ok && (status == "open" || status == "closed")
-	}
-	return open, ok
+		status := strings.ToLower(text(gap["status"]))
+		measure = strings.ToUpper(text(gap["measure"]))
+		return measure, status != "closed", measure != "" && (status == "open" || status == "closed")
+	})
 }

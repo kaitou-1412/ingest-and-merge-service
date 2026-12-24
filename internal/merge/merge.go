@@ -99,8 +99,8 @@ func Build(records []Record, claims []Claim, rules Rules, v2On bool) Result {
 	for _, r := range records {
 		versions[r.MemberID] = append(versions[r.MemberID], r)
 	}
-	v1 := newView(versions, claims, rules, false)
-	both := newView(versions, claims, rules, true)
+	v1 := newView(versions, claims, rules, nil)
+	both := newView(versions, claims, rules, &v1)
 	blocked := findBlocks(versions, v1, both)
 
 	// Reviews describe the data, not the switch, so they always cover both feeds.
@@ -194,17 +194,25 @@ type blockKey struct {
 	birthYear   int
 }
 
-// match groups records that are certainly the same person. A wrong merge is a
-// PHI incident; a duplicate is an annoyance, so any doubt keeps records apart.
-func match(current []Record) (clusters [][]Record, reviews []Review) {
-	blocks := map[blockKey][]Record{}
-	for _, r := range current {
-		k := blockKey{fold(r.LastName), r.Phone, r.BirthYear}
-		if k.last == "" || k.phone == "" || k.birthYear == 0 || fold(r.FirstName) == "" {
-			clusters = append(clusters, []Record{r}) // blanks never count as a match
+// keyOf returns what two records must share before their names are compared.
+// Blanks never count as a match.
+func keyOf(r Record) (k blockKey, ok bool) {
+	k = blockKey{fold(r.LastName), r.Phone, r.BirthYear}
+	return k, k.last != "" && k.phone != "" && k.birthYear != 0 && fold(r.FirstName) != ""
+}
+
+// match groups units that are certainly the same person, where a unit is one
+// record or records already known to belong together. A wrong merge is a PHI
+// incident; a duplicate is an annoyance, so any doubt keeps units apart.
+func match(units [][]Record) (clusters [][]Record, reviews []Review) {
+	blocks := map[blockKey][][]Record{}
+	for _, u := range units {
+		k, ok := keyOf(consolidate(u))
+		if !ok {
+			clusters = append(clusters, u)
 			continue
 		}
-		blocks[k] = append(blocks[k], r)
+		blocks[k] = append(blocks[k], u)
 	}
 	for _, block := range blocks {
 		c, r := resolve(block)
@@ -213,23 +221,21 @@ func match(current []Record) (clusters [][]Record, reviews []Review) {
 	return clusters, reviews
 }
 
-// resolve splits records sharing last name, birth year and phone into people.
+// resolve splits units sharing last name, birth year and phone into people.
 // Every pair in a person must match; if only some do (Pat with both Patricia
-// and Patrick), nobody in that group merges and it is flagged.
-func resolve(block []Record) (clusters [][]Record, reviews []Review) {
+// and Patrick), nothing in that group merges and it is flagged.
+func resolve(block [][]Record) (clusters [][]Record, reviews []Review) {
 	groups := components(block)
 	for _, group := range groups {
-		if allPairsMatch(group) {
-			clusters = append(clusters, group)
+		if person := slices.Concat(group...); allPairs(person, samePerson) {
+			clusters = append(clusters, person)
 			continue
 		}
-		for _, r := range group {
-			clusters = append(clusters, []Record{r})
-		}
-		reviews = append(reviews, Review{SourceIDs: ids(group), Reason: ReviewAmbiguousName})
+		clusters = append(clusters, group...)
+		reviews = append(reviews, Review{SourceIDs: ids(slices.Concat(group...)), Reason: ReviewAmbiguousName})
 	}
 	if len(groups) > 1 {
-		reviews = append(reviews, Review{SourceIDs: ids(block), Reason: ReviewPossibleSame})
+		reviews = append(reviews, Review{SourceIDs: ids(slices.Concat(block...)), Reason: ReviewPossibleSame})
 	}
 	return clusters, reviews
 }
@@ -241,14 +247,14 @@ func samePerson(a, b Record) bool {
 	return sameFirstName(a.FirstName, b.FirstName)
 }
 
-// components groups records linked directly or through others by samePerson.
-func components(rs []Record) [][]Record {
-	var groups [][]Record
-	for _, r := range rs {
-		joined := []Record{r}
-		var apart [][]Record
+// components groups units linked directly or through others by samePerson.
+func components(units [][]Record) [][][]Record {
+	var groups [][][]Record
+	for _, u := range units {
+		joined := [][]Record{u}
+		var apart [][][]Record
 		for _, g := range groups {
-			if slices.ContainsFunc(g, func(o Record) bool { return samePerson(r, o) }) {
+			if slices.ContainsFunc(g, func(o []Record) bool { return linked(u, o) }) {
 				joined = append(joined, g...)
 			} else {
 				apart = append(apart, g)
@@ -259,10 +265,16 @@ func components(rs []Record) [][]Record {
 	return groups
 }
 
-func allPairsMatch(rs []Record) bool {
+func linked(a, b []Record) bool {
+	return slices.ContainsFunc(a, func(x Record) bool {
+		return slices.ContainsFunc(b, func(y Record) bool { return samePerson(x, y) })
+	})
+}
+
+func allPairs(rs []Record, same func(a, b Record) bool) bool {
 	for i := range rs {
 		for j := i + 1; j < len(rs); j++ {
-			if !samePerson(rs[i], rs[j]) {
+			if !same(rs[i], rs[j]) {
 				return false
 			}
 		}

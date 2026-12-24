@@ -129,16 +129,15 @@ func TestV2CannotUnblock(t *testing.T) {
 	}
 }
 
-// v1 merges two IDs, one opted out. v2 gives the other a new phone, so they no
-// longer match. The block must outlive the merge.
-func TestBlockSurvivesASplit(t *testing.T) {
+// v1 merges two IDs, one opted out. v2 gives the other a new phone.
+func TestBlockSurvivesANewPhone(t *testing.T) {
 	in := []merge.Record{
 		rec("1", "Pat", func(r *merge.Record) { r.OptOut = true }), rec("2", "Patricia"),
 		recV2("2", "Patricia", "2026-12-22T03:00:00Z", func(r *merge.Record) { r.Phone = "5175550100" }),
 	}
 	res := build(in)
-	if len(res.Golden) != 2 {
-		t.Fatalf("%d people, want the pair split", len(res.Golden))
+	if len(res.Golden) != 1 {
+		t.Fatalf("%d people, want the pair kept together", len(res.Golden))
 	}
 	for _, g := range res.Golden {
 		if !g.OptOut {

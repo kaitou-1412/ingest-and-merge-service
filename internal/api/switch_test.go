@@ -57,3 +57,25 @@ func TestCutoverKeepsCallOrder(t *testing.T) {
 		t.Errorf("order changed: %d people with v2, %d without", len(withV2), len(withoutV2))
 	}
 }
+
+func TestReviewsListTheCases(t *testing.T) {
+	c := setup(t)
+	code, out := c.do("GET", "/v1/reviews", c.login("demo-lakeshore-care-manager"), "")
+	if code != 200 || out["count"] != 4.0 {
+		t.Fatalf("%d %v", code, out)
+	}
+	var ids []string
+	for _, r := range out["reviews"].([]any) {
+		m := r.(map[string]any)
+		if m["reason"] != "identity_mismatch" || len(m) != 2 {
+			t.Errorf("review = %v", m)
+		}
+		ids = append(ids, m["source_ids"].([]any)[0].(string))
+	}
+	if got := strings.Join(ids, " "); got != "SYN-M-124127 SYN-M-472782 SYN-M-694573 SYN-M-697754" {
+		t.Errorf("ids = %s", got)
+	}
+	if code, _ := c.do("GET", "/v1/reviews", c.login("demo-lakeshore-agent"), ""); code != 403 {
+		t.Errorf("agent: %d, want 403", code)
+	}
+}

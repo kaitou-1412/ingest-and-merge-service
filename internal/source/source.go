@@ -199,17 +199,32 @@ func instant(s string) (*time.Time, bool) {
 // gapList returns nil when the source gave no usable list, which is not the
 // same as an empty list.
 func gapList(v any) ([]string, bool) {
-	list, ok := v.([]any)
-	if !ok {
+	return readGaps(v, func(gap any) (measure string, open, ok bool) {
+		measure = strings.ToUpper(text(gap))
+		return measure, true, measure != ""
+	})
+}
+
+// readGaps returns the open measures. If an entry is unreadable the list is
+// flagged, and is unknown rather than empty when nothing open could be read:
+// reading it as "no gaps" would take the member off their list.
+func readGaps(v any, read func(any) (measure string, open, ok bool)) ([]string, bool) {
+	list, isList := v.([]any)
+	if !isList {
 		return nil, false
 	}
-	out := []string{}
-	for _, g := range list {
-		if s := strings.ToUpper(text(g)); s != "" {
-			out = append(out, s)
+	gaps, allOK := []string{}, true
+	for _, item := range list {
+		measure, open, ok := read(item)
+		allOK = allOK && ok
+		if measure != "" && open {
+			gaps = append(gaps, measure)
 		}
 	}
-	return out, true
+	if !allOK && len(gaps) == 0 {
+		return nil, false
+	}
+	return gaps, allOK
 }
 
 // OptOut reads the mixed opt-out coding. A blank means no preference stated.
