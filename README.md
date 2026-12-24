@@ -36,7 +36,9 @@ These keys are public on purpose. The key that can post new data is not in this 
 | `GET /v1/members/{id}` | Look up by golden ID or any source ID |
 | `GET /v1/members?care_manager=&language=&gap=&limit=&offset=` | Search |
 | `GET /v1/care-managers/{id}/worklist` | Prioritised worklist, e.g. `farouk-s` |
-| `POST /v1/ingest/members`, `/v1/ingest/claims` | Ingest one page |
+| `GET /v1/care-managers/unassigned/worklist` | Members with an open gap but no care manager |
+| `POST /v1/ingest/members`, `/v1/ingest/claims` | Ingest one page. Member pages may be v1 or v2 |
+| `PUT /v1/feeds/v2` | Rollback switch, `{"enabled": false}`. Needs the private ingest key |
 | `POST /v1/ingest/replay` | Re-ingest the bundled files |
 | `GET /v1/status`, `GET /` | Runs and counts (JSON for your tenant, public HTML for Lakeshore) |
 | `GET /healthz`, `/readyz`, `/metrics` | Liveness, readiness, Prometheus metrics |
@@ -80,17 +82,35 @@ With all three set, every file has at least 90% coverage. No function has a cogn
 
 - **Same person:** equal last name, birth year and phone, a matching or known-nickname first name, and no conflict on sex.
   Every pair in a group must match, so "Pat" cannot join a Patricia to a Patrick. Near misses go to `merge_reviews`.
-- **Conflicts:** the newest `last_contact_at` wins, compared as an instant. Ties fall to snapshot date, then the higher source ID.
-  Blanks never overwrite a value, whether from the same source ID or a duplicate.
+- **Conflicts:** v2 beats v1, then the newest `sourceUpdatedAt` wins. v1 has no update time, so v1 records are ordered by snapshot,
+  then by last contact. Blanks never overwrite a value, whether from the same source ID or a duplicate.
+- **Last contact:** an event, not a version, so the newest one wins from either feed.
 - **Opt-out:** any opted-out version of any merged ID blocks outreach for good. Newer records do not clear it.
-- **Gaps:** taken from the newest snapshot that lists them (a missing list means unknown, not none), then closed by claims from that measure year under any of the person's IDs.
+- **Gaps:** taken from the newest record that lists them (a missing list means unknown, not none), then closed by claims from that measure year under any of the person's IDs.
 - **Worklist order:** risk, then number of open gaps, then longest since contact. Wrong numbers, then people reached in the
   last 7 days, go last. Excluded members are counted by reason.
+
+## Source API v2
+
+Both feeds go to the same endpoint and are told apart by `apiVersion`; an unknown version is refused. v2 becomes the same internal
+record as v1 (`internal/source/v2.go`), and the two-feed rules live in `internal/merge/feeds.go`.
+
+- **Nothing blocked becomes contactable.** An opt-out or deceased status from either feed is final, and `granted` clears nothing. If v1
+  says `pending` and v2 says `active`, the member stays blocked and is flagged. A missing or unclear consent field blocks outreach.
+- **Same ID, different person.** All 4 IDs in both sample feeds have a different name, birth year and phone in v2. If first name, birth
+  year or sex conflicts, v1 keeps the ID, the v2 details are held for review, and v2's blocks still apply.
+- **Call order does not move.** Members known from v1 keep their v1 risk level.
+- **Nobody is dropped.** Members not in v2 yet stay on their list, marked `stale`. The status page counts stale, unassigned and review cases.
+- **Rollback switch.** Turning v2 off returns worklists to v1 details at once, while v2's blocks stay. Every flip is logged and shown on
+  the status page. v2 pages are still stored while it is off.
+
+Loading the v2 sample gives 113 people (one new), 17 opted out, 91 on care managers' lists (one opted out, one deceased) and 1 unassigned.
 
 ## Data issues found
 
 | Issue | Handling |
 |---|---|
+| v2 reuses 4 v1 IDs for people with different details | Held for review; see above |
 | 3 people appear under two IDs (Guadalupe/Lupe, Jon/Jonathan, Pat/Patricia) | Merged: 115 rows become 112 people |
 | 26 phone numbers are shared by different people | Phone alone never merges |
 | Pat and Patricia have the same contact instant in two offsets, but different care managers | Fixed tie-break; conflict recorded |
@@ -109,14 +129,15 @@ With all three set, every file has at least 90% coverage. No function has a cogn
   call about. For blocked members they learn only that.
   How a member opts back in is undecided.
 - **Rachel:** `pending` and `deceased` members are not called.
-- **Staleness:** records are marked stale after 24 hours. Our kickoff note paused agents after 7 days, but the sample snapshot is
+- **Quillon:** `riskTier` 4 is the highest (one table in `v2.go`), and the mismatched v2 IDs are not the v1 members.
+- **Staleness:** `stale` means not refreshed by v2 yet. Our kickoff note paused agents after 7 days, but the sample snapshot is
   already older than that, so the pause ships as a setting that is off.
 - A contact time without an offset is flagged and never wins on recency.
 
 ## Cut
 
 - **Live source client and queue:** the API is fictional; the note below covers both.
-- **Review screen and opt-out reversal:** both need an owner and a policy first.
+- **Review screen and opt-out reversal:** cases are recorded and counted, but resolved by hand. Only compliance may clear an opt-out.
 - **SSO, per-user audit of reads, key rotation, login rate limits:** needed before real PHI.
 - **Partial rebuilds:** each page rebuilds its tenant, which is simple and fine at this size only.
 
