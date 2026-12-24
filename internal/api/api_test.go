@@ -25,6 +25,12 @@ type client struct {
 
 func setup(t *testing.T, edit ...func(*Config)) client {
 	t.Helper()
+	return setupStore(t, func(*store.Store) {}, edit...)
+}
+
+// setupStore also hands over the store, for tests that break it.
+func setupStore(t *testing.T, use func(*store.Store), edit ...func(*Config)) client {
+	t.Helper()
 	url := os.Getenv("TEST_API_DATABASE_URL")
 	if url == "" {
 		t.Skip("TEST_API_DATABASE_URL is not set")
@@ -34,6 +40,7 @@ func setup(t *testing.T, edit ...func(*Config)) client {
 		t.Fatal(err)
 	}
 	t.Cleanup(st.Close)
+	use(st)
 	now, log := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC), &bytes.Buffer{}
 	cfg := Config{Keys: append(DemoKeys, Key{"secret-ingest", "lakeshore", RoleIngest}), TokenSecret: []byte("test-secret-test-secret"),
 		Now: func() time.Time { return now }, Log: slog.New(slog.NewJSONHandler(log, nil))}
@@ -131,7 +138,7 @@ func TestAgentsGetMinimumFieldsAndNoOptOuts(t *testing.T) {
 	tok := c.login("demo-lakeshore-agent")
 	allowed := "id first_name phone preferred_language open_gaps do_not_contact snapshot_date stale"
 	code, out := c.do("GET", "/v1/members?limit=200", tok, "")
-	if code != 200 || out["count"].(float64) != 94 { // 112 less 16 opted out and 2 pending
+	if code != 200 || out["count"].(float64) != 93 { // 112 less 16 opted out, 2 pending and 1 with no open gap
 		t.Fatalf("status %d, count %v", code, out["count"])
 	}
 	for _, m := range out["members"].([]any) {
@@ -140,6 +147,10 @@ func TestAgentsGetMinimumFieldsAndNoOptOuts(t *testing.T) {
 				t.Fatalf("agent received %s", k)
 			}
 		}
+	}
+	// SYN-M-586293 has no gap left, so an agent has no reason to call.
+	if _, m := c.do("GET", "/v1/members/SYN-M-586293", tok, ""); m["id"] == nil || m["phone"] != nil || m["first_name"] != nil {
+		t.Errorf("no-gap view = %v", m)
 	}
 	// SYN-M-000475 is opted out: the agent learns only that.
 	_, m := c.do("GET", "/v1/members/SYN-M-000475", tok, "")
@@ -167,8 +178,13 @@ func TestSearchFiltersAndLookup(t *testing.T) {
 	if a["id"] != b["id"] || a["id"] == nil {
 		t.Error("duplicate source IDs must resolve to one person")
 	}
-	if code, _ := c.do("GET", "/v1/members?phone=8045550159", tok, ""); code != 400 {
-		t.Errorf("phone in a URL: status %d", code)
+	if code, out := c.do("GET", "/v1/members?care_manager=&language=&gap=", tok, ""); code != 200 || out["count"] != 50.0 {
+		t.Errorf("empty filters must match everyone: %d, %v", code, out["count"])
+	}
+	for _, q := range []string{"phone=8045550159", "limit=0", "limit=x", "offset=-1", "care_manager=!!!", "language=%00"} {
+		if code, _ := c.do("GET", "/v1/members?"+q, tok, ""); code != 400 {
+			t.Errorf("search %s: status %d, want 400", q, code)
+		}
 	}
 }
 

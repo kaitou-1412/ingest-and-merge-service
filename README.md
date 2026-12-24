@@ -51,13 +51,16 @@ export DATABASE_URL=postgres://postgres:local@localhost:5433/postgres
 go run ./cmd/server          # http://localhost:8080, loads the sample files itself
 ```
 
-Tests that need Postgres are skipped unless you name two throwaway databases, which they empty:
+Tests that need Postgres are skipped unless you name three throwaway databases, which they empty:
 
 ```sh
-docker exec ims-db psql -U postgres -c 'CREATE DATABASE t1' -c 'CREATE DATABASE t2'
+docker exec ims-db psql -U postgres -c 'CREATE DATABASE t1' -c 'CREATE DATABASE t2' -c 'CREATE DATABASE t3'
 TEST_DATABASE_URL=postgres://postgres:local@localhost:5433/t1 \
-TEST_API_DATABASE_URL=postgres://postgres:local@localhost:5433/t2 go test -race ./...
+TEST_API_DATABASE_URL=postgres://postgres:local@localhost:5433/t2 \
+TEST_MAIN_DATABASE_URL=postgres://postgres:local@localhost:5433/t3 go test -race -coverpkg=./... ./...
 ```
+
+With all three set, every file has at least 90% coverage. No function has a cognitive complexity above 15.
 
 | Setting | Meaning |
 |---|---|
@@ -78,9 +81,9 @@ TEST_API_DATABASE_URL=postgres://postgres:local@localhost:5433/t2 go test -race 
 - **Same person:** equal last name, birth year and phone, a matching or known-nickname first name, and no conflict on sex.
   Every pair in a group must match, so "Pat" cannot join a Patricia to a Patrick. Near misses go to `merge_reviews`.
 - **Conflicts:** the newest `last_contact_at` wins, compared as an instant. Ties fall to snapshot date, then the higher source ID.
-  Blanks never overwrite a value.
+  Blanks never overwrite a value, whether from the same source ID or a duplicate.
 - **Opt-out:** any opted-out version of any merged ID blocks outreach for good. Newer records do not clear it.
-- **Gaps:** taken from the newest snapshot, then closed by claims from that measure year under any of the person's IDs.
+- **Gaps:** taken from the newest snapshot that lists them (a missing list means unknown, not none), then closed by claims from that measure year under any of the person's IDs.
 - **Worklist order:** risk, then number of open gaps, then longest since contact. Wrong numbers, then people reached in the
   last 7 days, go last. Excluded members are counted by reason.
 
@@ -102,7 +105,8 @@ TEST_API_DATABASE_URL=postgres://postgres:local@localhost:5433/t2 go test -race 
 
 - **Quality team:** a claim closes a gap when its note is `closes_gap`. We wanted paid claims only, plus a controlled reading
   for CBP, but the feed has neither. Rules are set per measure in `DefaultRules`. The measure year is assumed to end 2026-12-31.
-- **Aisha (compliance):** agents see first name, phone, language and open gaps. For blocked members they learn only that.
+- **Aisha (compliance):** agents see first name, phone, language and open gaps, and only for members with a gap to
+  call about. For blocked members they learn only that.
   How a member opts back in is undecided.
 - **Rachel:** `pending` and `deceased` members are not called.
 - **Staleness:** records are marked stale after 24 hours. Our kickoff note paused agents after 7 days, but the sample snapshot is

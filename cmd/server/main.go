@@ -2,9 +2,11 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -19,41 +21,34 @@ import (
 	"github.com/kaitou-1412/ingest-and-merge-service/internal/store"
 )
 
-func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(log); err != nil {
-		log.Error("server stopped", "error", err.Error())
-		os.Exit(1)
-	}
-}
+func main() { os.Exit(serve(os.Stdout, os.Getenv)) }
 
-func run(log *slog.Logger) error {
+// serve runs until the process is told to stop, and returns its exit code.
+func serve(out io.Writer, getenv func(string) string) int {
+	log := slog.New(slog.NewJSONHandler(out, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
+	if err := run(ctx, log, getenv); err != nil {
+		log.Error("server stopped", "error", err.Error())
+		return 1
 	}
+	return 0
+}
 
-	url := os.Getenv("DATABASE_URL")
+// run serves until ctx ends. Health checks work at once; the rest waits for start.
+func run(ctx context.Context, log *slog.Logger, getenv func(string) string) error {
+	url := getenv("DATABASE_URL")
 	if url == "" {
 		return errors.New("DATABASE_URL is required")
 	}
-	secret := []byte(os.Getenv("TOKEN_SECRET"))
-	if len(secret) < 16 {
-		log.Warn("TOKEN_SECRET missing or short; using a random one, so sessions end on restart")
-		secret = make([]byte, 32)
-		_, _ = rand.Read(secret)
+	cfg, err := config(log, getenv)
+	if err != nil {
+		return err
 	}
-	pauseDays, _ := strconv.Atoi(os.Getenv("AGENT_PAUSE_DAYS"))
-	keys := append(slices.Clone(api.DemoKeys),
-		api.Key{Secret: os.Getenv("LAKESHORE_INGEST_KEY"), Tenant: "lakeshore", Role: api.RoleIngest})
-	app := api.New(api.Config{Keys: keys, TokenSecret: secret, Now: time.Now, Log: log,
-		AgentPause: time.Duration(pauseDays) * 24 * time.Hour})
-
+	app := api.New(cfg)
 	go start(ctx, log, app, url)
 
+	port := cmp.Or(getenv("PORT"), "8080")
 	srv := &http.Server{
 		Addr:              ":" + port,
 		Handler:           app.Handler(),
@@ -67,15 +62,32 @@ func run(log *slog.Logger) error {
 
 	select {
 	case err := <-errc:
-		if !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-		return nil
+		return err
 	case <-ctx.Done():
-		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// ctx has ended, so the grace period needs its own.
+		grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		return srv.Shutdown(sctx)
+		return srv.Shutdown(grace)
 	}
+}
+
+func config(log *slog.Logger, getenv func(string) string) (api.Config, error) {
+	secret := []byte(getenv("TOKEN_SECRET"))
+	if len(secret) < 16 {
+		log.Warn("TOKEN_SECRET missing or short; using a random one, so sessions end on restart")
+		secret = []byte(rand.Text())
+	}
+	days, err := strconv.Atoi(cmp.Or(getenv("AGENT_PAUSE_DAYS"), "0"))
+	if err != nil || days < 0 {
+		return api.Config{}, errors.New("AGENT_PAUSE_DAYS must be a whole number, 0 or more")
+	}
+	return api.Config{
+		Keys:        append(slices.Clone(api.DemoKeys), api.Key{Secret: getenv("LAKESHORE_INGEST_KEY"), Tenant: "lakeshore", Role: api.RoleIngest}),
+		TokenSecret: secret,
+		AgentPause:  time.Duration(days) * 24 * time.Hour,
+		Now:         time.Now,
+		Log:         log,
+	}, nil
 }
 
 // start opens the database and loads the bundled files, retrying with backoff

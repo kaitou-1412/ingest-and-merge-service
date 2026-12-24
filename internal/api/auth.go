@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/kaitou-1412/ingest-and-merge-service/internal/store"
 )
 
 // Role decides what a caller can do.
@@ -85,9 +87,15 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusUnauthorized, "invalid_api_key", "Send a valid key in the X-API-Key header.")
 }
 
+// call is an authenticated request with the ready store.
+type call struct {
+	session
+	store *store.Store
+}
+
 // auth admits the listed roles. The tenant always comes from the token, never
 // from the request, so a caller cannot ask for another tenant's data.
-func (s *Server) auth(next func(http.ResponseWriter, *http.Request, session), roles ...Role) http.HandlerFunc {
+func (s *Server) auth(next func(http.ResponseWriter, *http.Request, call), roles ...Role) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		ses, valid := s.verify(token, s.cfg.Now())
@@ -102,6 +110,8 @@ func (s *Server) auth(next func(http.ResponseWriter, *http.Request, session), ro
 			writeError(w, http.StatusForbidden, "forbidden", "This role cannot use this endpoint.")
 			return
 		}
-		next(w, r, ses)
+		if st := s.db(w); st != nil {
+			next(w, r, call{ses, st})
+		}
 	}
 }

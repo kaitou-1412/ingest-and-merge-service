@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/kaitou-1412/ingest-and-merge-service/internal/store"
@@ -96,7 +97,7 @@ func (m *metrics) serve(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	last := ""
 	for _, series := range slices.Sorted(maps.Keys(m.counts)) {
-		if name := series[:slices.Index([]byte(series), '{')]; name != last {
+		if name, _, _ := strings.Cut(series, "{"); name != last {
 			fmt.Fprintf(w, "# TYPE %s counter\n", name)
 			last = name
 		}

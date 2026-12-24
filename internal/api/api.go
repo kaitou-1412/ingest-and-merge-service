@@ -2,6 +2,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,9 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -24,6 +28,16 @@ import (
 const PublicTenant = "lakeshore"
 
 const maxBody = 5 << 20
+
+const (
+	codeInternal = "internal"
+	msgInternal  = "Something went wrong."
+	codeNotFound = "not_found"
+)
+
+// filterValue needs a letter or digit: a care manager of "!!!" would otherwise
+// become an empty filter and match everyone.
+var filterValue = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 .\-]*$`)
 
 // Config holds everything the server needs beyond the store.
 type Config struct {
@@ -94,23 +108,24 @@ func (s *Server) observe(next http.Handler) http.Handler {
 		start, rec := time.Now(), &recorder{ResponseWriter: w}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		defer func() {
-			if v := recover(); v != nil {
-				s.cfg.Log.Error("panic", "route", r.Pattern, "type", fmt.Sprintf("%T", v))
-				if rec.status == 0 {
-					writeError(rec, http.StatusInternalServerError, "internal", "Something went wrong.")
-				}
-			}
-			route := r.Pattern
-			if route == "" {
-				route = "unmatched"
-			}
-			s.metrics.request(route, rec.status)
-			s.cfg.Log.Info("request", "route", route, "status", rec.status,
-				"ms", time.Since(start).Milliseconds(), "tenant", rec.tenant, "role", rec.role)
-		}()
+		defer s.finish(rec, r, start)
 		next.ServeHTTP(rec, r)
 	})
+}
+
+// finish is deferred, so recover works here. A panic value could hold PHI, so
+// only its type is logged.
+func (s *Server) finish(rec *recorder, r *http.Request, start time.Time) {
+	if v := recover(); v != nil {
+		s.cfg.Log.Error("panic", "route", r.Pattern, "type", fmt.Sprintf("%T", v))
+		if rec.status == 0 {
+			writeError(rec, http.StatusInternalServerError, codeInternal, msgInternal)
+		}
+	}
+	route := cmp.Or(r.Pattern, "unmatched")
+	s.metrics.request(route, rec.status)
+	s.cfg.Log.Info("request", "route", route, "status", rec.status,
+		"ms", time.Since(start).Milliseconds(), "tenant", rec.tenant, "role", rec.role)
 }
 
 // db returns the store, or answers 503 while the service is starting.
@@ -125,7 +140,7 @@ func (s *Server) db(w http.ResponseWriter) *store.Store {
 
 func (s *Server) fail(w http.ResponseWriter, err error) {
 	s.cfg.Log.Error("request failed", "error", store.SafeError(err))
-	writeError(w, http.StatusInternalServerError, "internal", "Something went wrong.")
+	writeError(w, http.StatusInternalServerError, codeInternal, msgInternal)
 }
 
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
@@ -166,16 +181,15 @@ type memberView struct {
 }
 
 // view applies the minimum-necessary rule. An agent gets what a call needs, and
-// for someone who must not be contacted, only that fact.
+// for someone they have no reason to call, no personal details.
 func (s *Server) view(m store.Member, role Role) memberView {
 	why := blockedReason(m)
 	v := memberView{ID: m.ID, DoNotContact: why != "", DoNotContactWhy: why,
 		SnapshotDate: m.SnapshotDate.Format("2006-01-02"), Stale: s.cfg.Now().Sub(m.SnapshotDate) > staleAfter}
 	if role == RoleAgent {
-		if why == "" {
+		v.DoNotContactWhy = ""
+		if why == "" && len(m.OpenGaps) > 0 {
 			v.FirstName, v.Phone, v.OpenGaps, v.Language = m.FirstName, formatPhone(m.Phone), m.OpenGaps, m.Language
-		} else {
-			v.DoNotContactWhy = ""
 		}
 		return v
 	}
@@ -190,47 +204,51 @@ func (s *Server) paused(m store.Member, role Role) bool {
 	return role == RoleAgent && s.cfg.AgentPause > 0 && s.cfg.Now().Sub(m.SnapshotDate) > s.cfg.AgentPause
 }
 
-func (s *Server) getMember(w http.ResponseWriter, r *http.Request, ses session) {
-	st := s.db(w)
-	if st == nil {
-		return
-	}
-	m, err := st.Get(r.Context(), ses.Tenant, r.PathValue("id"))
+func (s *Server) getMember(w http.ResponseWriter, r *http.Request, c call) {
+	m, err := c.store.Get(r.Context(), c.Tenant, r.PathValue("id"))
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		writeError(w, http.StatusNotFound, "not_found", "No such member.")
+		writeError(w, http.StatusNotFound, codeNotFound, "No such member.")
 	case err != nil:
 		s.fail(w, err)
-	case s.paused(m, ses.Role):
+	case s.paused(m, c.Role):
 		writeError(w, http.StatusConflict, "data_too_old", "Agent outreach is paused until the data is refreshed.")
 	default:
-		writeJSON(w, http.StatusOK, s.view(m, ses.Role))
+		writeJSON(w, http.StatusOK, s.view(m, c.Role))
 	}
 }
 
-func (s *Server) search(w http.ResponseWriter, r *http.Request, ses session) {
-	st := s.db(w)
-	if st == nil {
-		return
-	}
-	q := r.URL.Query()
+// parseSearch rejects unknown parameters, which also stops names and phones
+// being used in URLs, and returns what is wrong when it cannot search.
+func parseSearch(q url.Values) (f store.Filter, problem string) {
 	for k := range q {
-		switch k {
-		case "care_manager", "language", "gap", "limit", "offset":
-		default: // also stops names and phones being used in URLs
-			writeError(w, http.StatusBadRequest, "unknown_parameter", "Use care_manager, language, gap, limit or offset.")
-			return
+		if !slices.Contains([]string{"care_manager", "language", "gap", "limit", "offset"}, k) {
+			return f, "Use care_manager, language, gap, limit or offset."
+		}
+		if v := q.Get(k); v != "" && !filterValue.MatchString(v) {
+			return f, "A filter value has unsupported characters."
 		}
 	}
-	limit, ok1 := intParam(q.Get("limit"), 50, 1, 200)
-	offset, ok2 := intParam(q.Get("offset"), 0, 0, 1<<30)
-	if !ok1 || !ok2 {
-		writeError(w, http.StatusBadRequest, "invalid_page", "limit must be 1 to 200 and offset 0 or more.")
+	var okLimit, okOffset bool
+	f.Limit, okLimit = intParam(q.Get("limit"), 50, 1, 200)
+	f.Offset, okOffset = intParam(q.Get("offset"), 0, 0, 1<<30)
+	if !okLimit || !okOffset {
+		return f, "limit must be 1 to 200 and offset 0 or more."
+	}
+	f.CareManager, f.Language, f.Gap = store.Slug(q.Get("care_manager")), strings.ToLower(q.Get("language")), strings.ToUpper(q.Get("gap"))
+	return f, ""
+}
+
+func (s *Server) search(w http.ResponseWriter, r *http.Request, c call) {
+	f, problem := parseSearch(r.URL.Query())
+	if problem != "" {
+		writeError(w, http.StatusBadRequest, "invalid_search", problem)
 		return
 	}
-	ms, err := st.Search(r.Context(), ses.Tenant, store.Filter{
-		CareManager: store.Slug(q.Get("care_manager")), Language: strings.ToLower(q.Get("language")),
-		Gap: strings.ToUpper(q.Get("gap")), ContactableOnly: ses.Role == RoleAgent, Limit: limit + 1, Offset: offset})
+	limit, offset := f.Limit, f.Offset
+	f.Limit++ // one extra row shows whether another page follows
+	f.ContactableOnly = c.Role == RoleAgent
+	ms, err := c.store.Search(r.Context(), c.Tenant, f)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -241,27 +259,23 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request, ses session) {
 	}
 	out := []memberView{}
 	for _, m := range ms {
-		if !s.paused(m, ses.Role) {
-			out = append(out, s.view(m, ses.Role))
+		if !s.paused(m, c.Role) {
+			out = append(out, s.view(m, c.Role))
 		}
 	}
 	resp["members"], resp["count"] = out, len(out)
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) worklist(w http.ResponseWriter, r *http.Request, ses session) {
-	st := s.db(w)
-	if st == nil {
-		return
-	}
+func (s *Server) worklist(w http.ResponseWriter, r *http.Request, c call) {
 	id := store.Slug(r.PathValue("id"))
-	ms, err := st.Search(r.Context(), ses.Tenant, store.Filter{CareManager: id})
+	ms, err := c.store.Search(r.Context(), c.Tenant, store.Filter{CareManager: id})
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	if id == "" || len(ms) == 0 {
-		writeError(w, http.StatusNotFound, "not_found", "No such care manager.")
+		writeError(w, http.StatusNotFound, codeNotFound, "No such care manager.")
 		return
 	}
 	type item struct {
@@ -272,12 +286,12 @@ func (s *Server) worklist(w http.ResponseWriter, r *http.Request, ses session) {
 	list, excluded := rank(ms, s.cfg.Now())
 	items := []item{}
 	for _, e := range list {
-		if s.paused(e.member, ses.Role) {
+		if s.paused(e.member, c.Role) {
 			excluded["data_too_old"]++
 			continue
 		}
-		it := item{Rank: len(items) + 1, Member: s.view(e.member, ses.Role)}
-		if ses.Role != RoleAgent {
+		it := item{Rank: len(items) + 1, Member: s.view(e.member, c.Role)}
+		if c.Role != RoleAgent {
 			it.Reasons = e.reasons
 		}
 		items = append(items, it)
@@ -286,19 +300,15 @@ func (s *Server) worklist(w http.ResponseWriter, r *http.Request, ses session) {
 		"care_manager_id": id, "count": len(items), "excluded": excluded, "worklist": items})
 }
 
-func (s *Server) ingest(w http.ResponseWriter, r *http.Request, ses session) {
-	st := s.db(w)
-	if st == nil {
-		return
-	}
+func (s *Server) ingest(w http.ResponseWriter, r *http.Request, c call) {
 	var do func(context.Context, string, []byte) (store.Run, error)
 	switch r.PathValue("kind") {
 	case "members":
-		do = st.IngestMembers
+		do = c.store.IngestMembers
 	case "claims":
-		do = st.IngestClaims
+		do = c.store.IngestClaims
 	default:
-		writeError(w, http.StatusNotFound, "not_found", "Ingest members or claims.")
+		writeError(w, http.StatusNotFound, codeNotFound, "Ingest members or claims.")
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
@@ -306,25 +316,21 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, ses session) {
 		writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "Send at most 5 MB per page.")
 		return
 	}
-	run, err := do(r.Context(), ses.Tenant, body)
+	run, err := do(r.Context(), c.Tenant, body)
 	switch {
 	case errors.Is(err, source.ErrPage):
-		s.ingested(ses.Tenant, run)
+		s.ingested(c.Tenant, run)
 		writeError(w, http.StatusBadRequest, "invalid_page", err.Error())
 	case err != nil:
 		s.fail(w, err)
 	default:
-		s.ingested(ses.Tenant, run)
+		s.ingested(c.Tenant, run)
 		writeJSON(w, http.StatusOK, run)
 	}
 }
 
-func (s *Server) replay(w http.ResponseWriter, r *http.Request, ses session) {
-	st := s.db(w)
-	if st == nil {
-		return
-	}
-	runs, err := s.LoadBundled(r.Context(), st, ses.Tenant)
+func (s *Server) replay(w http.ResponseWriter, r *http.Request, c call) {
+	runs, err := s.LoadBundled(r.Context(), c.store, c.Tenant)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -365,17 +371,13 @@ func (s *Server) ingested(tenant string, run store.Run) {
 		"rejected", run.Rejected, "flagged", run.Flagged, "golden_changed", run.GoldenChanged)
 }
 
-func (s *Server) status(w http.ResponseWriter, r *http.Request, ses session) {
-	st := s.db(w)
-	if st == nil {
-		return
-	}
-	counts, runs, err := st.Status(r.Context(), ses.Tenant)
+func (s *Server) status(w http.ResponseWriter, r *http.Request, c call) {
+	counts, runs, err := c.store.Status(r.Context(), c.Tenant)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tenant": ses.Tenant, "counts": counts, "runs": runs})
+	writeJSON(w, http.StatusOK, map[string]any{"tenant": c.Tenant, "counts": counts, "runs": runs})
 }
 
 func formatPhone(d string) string {
